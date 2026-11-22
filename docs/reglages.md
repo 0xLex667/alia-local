@@ -43,3 +43,7 @@ La plupart des clés se règlent aussi depuis l'onglet Réglages. Si le fichier 
 
 - `dossiers_autorises` : dossiers où l'outil `creer_projet_claude` peut créer un projet, sous la forme nom court → chemin complet ; sans cette clé, l'outil refuse toute création.
 - `autorisations_toujours` : outils de niveau N2 autorisés sans confirmation (`ouvrir_application`, `ouvrir_site`) ; se remplit avec la case « Toujours autoriser » et se vide dans l'onglet Réglages.
+
+## Page web (Tailscale)
+
+- `web_mot_de_passe_hash` : hachage du code d'accès à la page web (`http://<adresse Tailscale du PC>:2020`), créé à la première ouverture de la page ; ne le remplis jamais à la main ; vide ou absent, la page propose de créer un code (6 à 10 chiffres) ; pour changer un code oublié, vide cette clé et relance la page.

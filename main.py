@@ -39,6 +39,8 @@ if sys.platform == "darwin":
     from plateforme_mac import launch_application, change_volume, stop_speaking, play_wav_until
 else:
     from plateforme_windows import launch_application, change_volume, stop_speaking, play_wav_until
+# Serveur web (discussion depuis un autre appareil, via Tailscale)
+from serveur_web import run_web_server
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)  # dossier de Alia.exe
@@ -133,6 +135,12 @@ BASE_STYLE_RULE = (
     "Réponds avec un ton naturel, comme dans une conversation orale : "
     "des phrases simples, sans répéter les termes de la question. "
     "N'emploie jamais de formules du type « je me souviens que »."
+)
+MEMORY_RULE = (
+    "Utilise ces informations seulement si l'utilisateur pose une question "
+    "sur lui, ou si elles changent vraiment la réponse. Ne dis jamais que tu "
+    "te souviens de quelque chose, et ne cite jamais un projet, une ville ou "
+    "une autre information sans lien avec la demande."
 )
 
 # Applications que Alia a le droit d'ouvrir : clé -> (nom affiché, programme)
@@ -2421,13 +2429,7 @@ class ChatTab(QWidget):
         facts = format_facts()
         system_parts = [BASE_STYLE_RULE]
         if facts:
-            instruction = (
-                "Utilise ces informations seulement si l'utilisateur pose une question "
-                "sur lui, ou si elles changent vraiment la réponse. Ne dis jamais que tu "
-                "te souviens de quelque chose, et ne cite jamais un projet, une ville ou "
-                "une autre information sans lien avec la demande."
-            )
-            system_parts.append(facts + "\n\n" + instruction)
+            system_parts.append(facts + "\n\n" + MEMORY_RULE)
         if self.conversation_active:
             system_parts.append(VOICE_REPLY_RULE)
         history = [{"role": "system", "content": "\n\n".join(system_parts)}] + history
@@ -3443,6 +3445,23 @@ class AliaWindow(QWidget):
         self.chat.render()
 
 
+def web_reply(history):
+    """Réponse d'Alia pour la page web : même modèle Ollama et même consigne, sans outils."""
+    url, model = load_settings_file()
+    system_parts = [BASE_STYLE_RULE]
+    facts = format_facts()
+    if facts:
+        system_parts.append(facts + "\n\n" + MEMORY_RULE)
+    messages = [{"role": "system", "content": "\n\n".join(system_parts)}] + history
+    response = requests.post(
+        f"{url.rstrip('/')}/api/chat",
+        json={"model": model, "messages": messages, "stream": False},
+        timeout=120,
+    )
+    response.raise_for_status()
+    return response.json().get("message", {}).get("content", "").strip()
+
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(ICON_PATH))
@@ -3451,4 +3470,6 @@ if __name__ == "__main__":
     app.setStyleSheet(build_app_style())
     window = AliaWindow()
     window.show()
+    # Serveur web en arrière-plan (adresse Tailscale, port 2020) : n'empêche pas l'interface
+    threading.Thread(target=run_web_server, args=(SETTINGS_PATH, web_reply), daemon=True).start()
     sys.exit(app.exec())

@@ -22,5 +22,6 @@
     "dossiers_autorises": {
         "projets": "C:\\Users\\Votre_nom\\Desktop\\Projets"
     },
-    "autorisations_toujours": []
+    "autorisations_toujours": [],
+    "web_mot_de_passe_hash": ""
 }
