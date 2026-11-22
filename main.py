@@ -34,6 +34,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QObject, QThread, pyqtSignal, Qt, QTimer, QPointF, QRectF
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QFont, QPolygonF, QRadialGradient
 from memoire import save_fact, forget_fact, format_facts
+# Fonctions propres à Windows (son, volume, lancement d'applications)
+from plateforme_windows import launch_application, change_volume, stop_speaking, play_wav_until
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)  # dossier de Alia.exe
@@ -698,12 +700,7 @@ def open_allowed_application(key):
     if key not in TOOL_APPS:
         return "Application non autorisée."
     label, program = TOOL_APPS[key]
-    try:
-        # Liste d'arguments, sans shell : seul le programme de la liste est lancé
-        subprocess.Popen([program])
-    except OSError as e:
-        return f"Impossible d'ouvrir {label} : {e}"
-    return f"{label} a été ouvert."
+    return launch_application(label, program)
 
 
 def open_allowed_site(key):
@@ -716,37 +713,6 @@ def open_allowed_site(key):
     except Exception as e:
         return f"Impossible d'ouvrir {label} : {e}"
     return f"{label} a été ouvert dans le navigateur."
-
-
-def press_media_key(vk_code):
-    """Envoie une touche multimédia à Windows (volume)."""
-    import ctypes
-
-    key_up = 0x0002
-    ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
-    ctypes.windll.user32.keybd_event(vk_code, 0, key_up, 0)
-
-
-def change_volume(action):
-    """Monte, baisse ou coupe le volume de Windows. Renvoie un message pour le modèle."""
-    if sys.platform != "win32":
-        return "Le réglage du volume n'est disponible que sous Windows."
-    VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP = 0xAD, 0xAE, 0xAF
-    try:
-        if action == "monter":
-            for _ in range(5):          # environ 2 % par appui
-                press_media_key(VK_VOLUME_UP)
-            return "Volume augmenté."
-        if action == "baisser":
-            for _ in range(5):
-                press_media_key(VK_VOLUME_DOWN)
-            return "Volume baissé."
-        if action == "couper":
-            press_media_key(VK_VOLUME_MUTE)
-            return "Son coupé ou rétabli."
-    except Exception as e:
-        return f"Impossible de régler le volume : {e}"
-    return "Action de volume inconnue."
 
 
 def load_allowed_dirs():
@@ -1257,15 +1223,6 @@ def is_cancel_command(text):
     return re.search(r"\b(annule|annuler|stop)\b", text.lower()) is not None
 
 
-def stop_speaking():
-    """Arrête la lecture en cours, si elle existe."""
-    try:
-        import winsound
-        winsound.PlaySound(None, winsound.SND_PURGE)
-    except Exception:
-        pass
-
-
 def clean_for_speech(text):
     """Prépare le texte pour Piper : retire la mise en forme, les sources, les symboles et les emojis."""
     import unicodedata
@@ -1378,17 +1335,9 @@ class SpeakWorker(QThread):
             return
 
         try:
-            import winsound
-
             duration = wav_duration(wav_path)
-            self.playback_started.emit()
-            # Lecture asynchrone : le thread reste libre de surveiller l'arrêt
-            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
-            end = time.monotonic() + duration
-            while time.monotonic() < end and not self._stop_requested:
-                time.sleep(0.05)
-            # Coupe le son si la lecture continue encore (arrêt demandé)
-            winsound.PlaySound(None, winsound.SND_PURGE)
+            play_wav_until(wav_path, duration, lambda: self._stop_requested,
+                           on_start=self.playback_started.emit)
         except ImportError:
             self.failed.emit("La lecture audio n'est disponible que sous Windows.")
         except RuntimeError as e:
