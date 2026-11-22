@@ -10,6 +10,7 @@
 Module standard seulement (http.server) : aucune dépendance à ajouter.
 """
 
+import base64
 import hashlib
 import hmac
 import html
@@ -189,6 +190,21 @@ form.inline{display:flex;gap:8px}form.inline input{flex:1;margin:0}
 """
 
 
+# Compte à rebours de la page « Accès bloqué » : le serveur donne le temps restant au moment
+# de l'envoi (data-reste, en secondes), le script en déduit l'heure de fin avec l'horloge du
+# navigateur, puis recalcule l'affichage chaque seconde et recharge la page à zéro.
+COUNTDOWN_SCRIPT = (
+    "(function(){var e=document.getElementById('reste');"
+    "var fin=Date.now()+Number(e.dataset.reste)*1000;"
+    "function tick(){var s=Math.ceil((fin-Date.now())/1000);"
+    "if(s<=0){location.replace('/');return;}"
+    "e.textContent=Math.floor(s/60)+' min '+('0'+s%60).slice(-2)+' s';"
+    "setTimeout(tick,1000);}tick();})();"
+)
+# Seul ce script précis est autorisé par la politique de sécurité (empreinte SHA-256).
+COUNTDOWN_HASH = base64.b64encode(hashlib.sha256(COUNTDOWN_SCRIPT.encode("utf-8")).digest()).decode()
+
+
 def page(body, refresh=None):
     meta = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
     return (
@@ -223,9 +239,10 @@ def login_page(state, message=""):
         minutes, seconds = divmod(int(remaining + 0.999), 60)
         return page(
             "<div class='card'><h2>Accès bloqué</h2>"
-            f"<p class='err'>Trop de tentatives. Réessaie dans {minutes} min {seconds:02d} s.</p>"
-            "</div>",
-            refresh=min(remaining + 1, 30),
+            f"<p class='err'>Trop de tentatives. Réessaie dans <span id='reste' "
+            f"data-reste='{remaining:.3f}'>{minutes} min {seconds:02d} s</span>.</p>"
+            f"</div><script>{COUNTDOWN_SCRIPT}</script>",
+            refresh=remaining + 1,      # secours sans JavaScript : un seul rechargement, à la fin
         )
     return page(
         "<div class='card'><h2>Connexion</h2>"
@@ -286,7 +303,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                         f"script-src 'sha256-{COUNTDOWN_HASH}'")
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
