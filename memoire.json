@@ -1,0 +1,26 @@
+{
+    "prenom": {
+        "value": "alexandre",
+        "date": "2026-11-22"
+    },
+    "date_naissance": {
+        "value": "18 mai 1998",
+        "date": "2026-11-22"
+    },
+    "nom": {
+        "value": "alex",
+        "date": "2026-11-22"
+    },
+    "date_de_naissance": {
+        "value": "18 mai 1998",
+        "date": "2026-11-22"
+    },
+    "ville": {
+        "value": "Saint-Chef",
+        "date": "2026-11-22"
+    },
+    "nom_dusage": {
+        "value": "Alex",
+        "date": "2026-11-22"
+    }
+}

@@ -1,0 +1,12 @@
+settings.json
+conversations.json
+projects.json
+
+venv/
+build/
+dist/
+models/
+__pycache__/
+*.pyc
+*.wav
+.env
