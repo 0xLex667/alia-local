@@ -89,6 +89,11 @@ BARGE_IN_TICK_MS = 50
 PIPER_EXE = r"E:\venv\Scripts\piper.exe"
 PIPER_VOICE = r"E:\models\fr_FR-siwis-medium.onnx"
 DEFAULT_VOICE_VOLUME = 50       # en pourcentage, entre 10 et 100
+VOICE_REPLY_RULE = (
+    "Tu es en conversation vocale : ta réponse sera lue à voix haute. "
+    "Réponds en deux ou trois phrases maximum, sans liste, sans Markdown "
+    "et sans code."
+)
 
 # Applications que Alia a le droit d'ouvrir : clé -> (nom affiché, programme)
 TOOL_APPS = {
@@ -1904,12 +1909,17 @@ class ChatTab(QWidget):
         history = [{"role": m["role"], "content": m["content"]}
                    for m in self.current["messages"]]
         facts = format_facts()
+        system_parts = []
         if facts:
             instruction = (
                 "Quand l'utilisateur te demande ce que tu sais de lui, "
                 "réponds directement avec ces informations, sans hésiter."
             )
-            history = [{"role": "system", "content": facts + "\n\n" + instruction}] + history
+            system_parts.append(facts + "\n\n" + instruction)
+        if self.conversation_active:
+            system_parts.append(VOICE_REPLY_RULE)
+        if system_parts:
+            history = [{"role": "system", "content": "\n\n".join(system_parts)}] + history
         return history
 
     def discard_last_user_message(self):

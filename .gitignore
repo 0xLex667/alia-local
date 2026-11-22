@@ -1,6 +1,7 @@
 settings.json
 conversations.json
 projects.json
+memoire.json
 
 venv/
 build/
