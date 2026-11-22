@@ -22,6 +22,7 @@ Alia est un assistant personnel en français qui tourne sur ton PC Windows. 💻
 - 👂 **faster-whisper** transcrit ta voix en texte, sur le processeur (modèle `small`).
 - 🔊 **Piper** lit les réponses à voix haute avec une voix française.
 - 🧑‍💻 **Claude Code** crée les projets demandés, après ta confirmation.
+- 🌡️ **LibreHardwareMonitor** fournit la température CPU affichée dans le tableau de bord. Il doit être lancé en administrateur, avec son serveur web activé ; sans lui, le cadran affiche « N/A ».
 
 ## 🚀 Installation
 
@@ -29,7 +30,8 @@ Alia est un assistant personnel en français qui tourne sur ton PC Windows. 💻
 2. 📥 Télécharge le modèle : `ollama pull qwen3.5:9b`.
 3. 📦 Installe les dépendances : `py -3.13 -m pip install PyQt6 requests faster-whisper sounddevice numpy psutil`.
 4. 📄 Copie `settings.example.json` en `settings.json`, puis renseigne tes valeurs.
-5. ▶️ Lance l'application : `py -3.13 main.py`.
+5. 🌡️ Pour la température CPU, télécharge LibreHardwareMonitor depuis la page des releases officielles sur GitHub (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), puis lance-le en administrateur avant Alia et active son serveur web (Options > Remote Web Server > Run, port 8085).
+6. ▶️ Lance l'application : `py -3.13 main.py`.
 
 ## ⚙️ Réglages à renseigner
 

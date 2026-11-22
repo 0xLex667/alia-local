@@ -160,6 +160,8 @@ TOOL_SITES = {
 
 MINUTEUR_MAX_MINUTES = 180
 CLAUDE_TIMEOUT_SECONDS = 300    # délai maximum pour Claude Code (cinq minutes)
+CPU_TEMP_REFRESH_SECONDS = 2    # température CPU (LibreHardwareMonitor) relue toutes les 2 s
+LHM_DATA_URL = "http://localhost:8085/data.json"   # serveur web de LibreHardwareMonitor
 
 # Météo : Open-Meteo, sans clé d'API
 METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -968,6 +970,35 @@ class ClaudeProjectWorker(QThread):
             self.output = "Claude Code n'a pas terminé en cinq minutes : il a été arrêté."
         except OSError as e:
             self.output = f"Impossible de lancer Claude Code : {e}"
+
+
+def lhm_cpu_temperature(data):
+    """Température du processeur dans l'arbre data.json de LibreHardwareMonitor, ou None.
+
+    Capteur préféré : « CPU Package » (Intel) ou « Core (Tctl/Tdie) » (AMD), sinon le plus
+    chaud des capteurs de température du processeur.
+    """
+    sensors = {}
+
+    def walk(node, in_cpu=False, in_temps=False):
+        image = str(node.get("ImageURL", "")).lower()
+        text = str(node.get("Text", ""))
+        sensor_id = str(node.get("SensorId", ""))
+        in_cpu = in_cpu or "cpu.png" in image
+        in_temps = in_temps or (in_cpu and text == "Temperatures")
+        is_cpu_temp = re.match(r"^/(intel|amd)cpu/\d+/temperature/", sensor_id) or (
+            in_temps and not node.get("Children"))
+        if is_cpu_temp:
+            match = re.search(r"-?\d+(?:[.,]\d+)?", str(node.get("Value", "")))
+            if match:
+                sensors[text] = float(match.group().replace(",", "."))
+        for child in node.get("Children") or []:
+            walk(child, in_cpu, in_temps)
+
+    walk(data)
+    preferred = [v for n, v in sensors.items() if "Package" in n or "Tctl" in n or "Tdie" in n]
+    values = preferred or list(sensors.values())
+    return round(max(values)) if values else None
 
 
 class TaskQueue(QObject):
@@ -3361,8 +3392,63 @@ class AudioDevicesDialog(ParametersDialog):
         })
 
 
+class PermissionsDialog(ParametersDialog):
+    """Autorisations : les outils toujours autorisés, retirables un par un."""
+
+    def __init__(self, parent=None):
+        super().__init__("Autorisations", parent)
+        self.permissions_box = QWidget()
+        self.permissions_layout = QVBoxLayout(self.permissions_box)
+        self.permissions_layout.setContentsMargins(0, 0, 0, 0)
+        form = QFormLayout()
+        form.addRow(section_title("Autorisations mémorisées"))
+        form.addRow(self.permissions_box)
+        self.content.addLayout(form)
+        self.refresh_permissions()
+        self.resize(420, 220)
+
+    def showEvent(self, event):
+        """À chaque ouverture, la liste reprend les autorisations ajoutées depuis le chat."""
+        super().showEvent(event)
+        self.refresh_permissions()
+
+    def refresh_permissions(self):
+        """Une ligne par outil toujours autorisé, avec un bouton « Retirer »."""
+        while self.permissions_layout.count():
+            item = self.permissions_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        names = load_always_allowed()
+        if not names:
+            self.permissions_layout.addWidget(QLabel("Aucune autorisation mémorisée."))
+            return
+        for name in names:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(name), 1)
+            remove_btn = QPushButton("Retirer")
+            remove_btn.clicked.connect(lambda _, n=name: self.remove_permission(n))
+            row_layout.addWidget(remove_btn)
+            self.permissions_layout.addWidget(row)
+
+    def remove_permission(self, name):
+        """Retire tout de suite une autorisation : l'outil redemandera ta confirmation."""
+        try:
+            save_always_allowed([n for n in load_always_allowed() if n != name])
+        except (OSError, SettingsUnreadableError) as e:
+            QMessageBox.warning(self, "Erreur", f"Sauvegarde impossible : {e}")
+            return
+        self.status.setText(f"Autorisation retirée : {name}.")
+        self.refresh_permissions()
+
+    def apply(self):
+        """Les retraits sont enregistrés tout de suite : Appliquer relit seulement la liste."""
+        self.refresh_permissions()
+
+
 class EngineProvidersDialog(ParametersDialog):
-    """Engine & Providers : mode Cloud (Claude) ou Local (Whisper, Ollama, Piper), recherche web, autorisations."""
+    """Engine & Providers : mode Cloud (Claude) ou Local (Whisper, Ollama, Piper), clés API."""
 
     LOCAL_PROVIDERS = [("Ollama", True), ("LM Studio (bientôt)", False), ("llama.cpp (bientôt)", False)]
     LISTEN_ENGINES = ["Whisper"]   # moteurs d'écoute ; d'autres pourront s'ajouter ici
@@ -3464,24 +3550,9 @@ class EngineProvidersDialog(ParametersDialog):
         local_form.addRow("Claude Code :", self.claude_code_check)
         self.content.addWidget(self.local_box)
 
-        # Autorisations, communes aux deux modes
-        self.permissions_box = QWidget()
-        self.permissions_layout = QVBoxLayout(self.permissions_box)
-        self.permissions_layout.setContentsMargins(0, 0, 0, 0)
-        common_form = QFormLayout()
-        common_form.addRow(section_title("Autorisations mémorisées"))
-        common_form.addRow(self.permissions_box)
-        self.content.addLayout(common_form)
-
-        self.refresh_permissions()
         self.update_mode()
         self.refresh_models(silent=True)
         self.resize(560, 640)
-
-    def showEvent(self, event):
-        """À chaque ouverture, la liste reprend les autorisations ajoutées depuis le chat."""
-        super().showEvent(event)
-        self.refresh_permissions()
 
     def update_mode(self):
         cloud = self.mode_combo.currentData() == "cloud"
@@ -3504,36 +3575,6 @@ class EngineProvidersDialog(ParametersDialog):
             self.ollama_combo.setCurrentText(current)
         if not silent:
             self.status.setText(f"{len(names)} modèle(s) Qwen trouvé(s).")
-
-    def refresh_permissions(self):
-        """Une ligne par outil toujours autorisé, avec un bouton « Retirer »."""
-        while self.permissions_layout.count():
-            item = self.permissions_layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        names = load_always_allowed()
-        if not names:
-            self.permissions_layout.addWidget(QLabel("Aucune autorisation mémorisée."))
-            return
-        for name in names:
-            row = QWidget()
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.addWidget(QLabel(name), 1)
-            remove_btn = QPushButton("Retirer")
-            remove_btn.clicked.connect(lambda _, n=name: self.remove_permission(n))
-            row_layout.addWidget(remove_btn)
-            self.permissions_layout.addWidget(row)
-
-    def remove_permission(self, name):
-        """Retire tout de suite une autorisation : l'outil redemandera ta confirmation."""
-        try:
-            save_always_allowed([n for n in load_always_allowed() if n != name])
-        except (OSError, SettingsUnreadableError) as e:
-            QMessageBox.warning(self, "Erreur", f"Sauvegarde impossible : {e}")
-            return
-        self.status.setText(f"Autorisation retirée : {name}.")
-        self.refresh_permissions()
 
     def apply(self):
         global PIPER_VOICE
@@ -4131,6 +4172,8 @@ class AliaWindow(QWidget):
                                      lambda: self.open_parameters(CustomiseAssistantDialog))
         self.settings_menu.addAction("Audio Devices",
                                      lambda: self.open_parameters(AudioDevicesDialog))
+        self.settings_menu.addAction("Autorisations",
+                                     lambda: self.open_parameters(PermissionsDialog))
         self.settings_menu.addAction("Engine & Providers",
                                      lambda: self.open_parameters(EngineProvidersDialog))
         clock_box.addSpacing(4)
@@ -4221,6 +4264,10 @@ class AliaWindow(QWidget):
         self.gpu_value = "--"
         self.gpu_temp = "--"
         self.gpu_busy = False
+        # Température CPU : lue dans LibreHardwareMonitor, en arrière-plan aussi
+        self.cpu_temp = "--"
+        self.cpu_temp_busy = False
+        self.cpu_temp_read_at = 0.0
         self.update_system_stats()
         self.stats_timer = QTimer(self)
         self.stats_timer.timeout.connect(self.update_system_stats)
@@ -4346,10 +4393,16 @@ class AliaWindow(QWidget):
         gauges["MEMOIRE"].set_value(psutil.virtual_memory().percent)
         gauges["GPU"].set_value(self.gpu_value)
         self.system_box.set_temperature("GPU", self.gpu_temp)
-        self.system_box.set_temperature("CPU", "N/A")
+        self.system_box.set_temperature("CPU", self.cpu_temp)
         if not self.gpu_busy:
             self.gpu_busy = True
             threading.Thread(target=self.read_gpu_usage, daemon=True).start()
+        # Lecture un peu plus espacée que le GPU
+        now = time.monotonic()
+        if not self.cpu_temp_busy and now - self.cpu_temp_read_at >= CPU_TEMP_REFRESH_SECONDS:
+            self.cpu_temp_busy = True
+            self.cpu_temp_read_at = now
+            threading.Thread(target=self.read_cpu_temperature, daemon=True).start()
 
     def read_gpu_usage(self):
         """Lit l'utilisation et la température du GPU avec nvidia-smi (« N/A » si la commande échoue)."""
@@ -4368,6 +4421,22 @@ class AliaWindow(QWidget):
             self.gpu_temp = "N/A"
         finally:
             self.gpu_busy = False
+
+    def read_cpu_temperature(self):
+        """Lit la température du processeur sur le serveur web de LibreHardwareMonitor.
+
+        LibreHardwareMonitor doit tourner, lancé en administrateur, avec son serveur web
+        activé (Options > Remote Web Server > Run). « N/A » s'il ne répond pas.
+        """
+        try:
+            response = requests.get(LHM_DATA_URL, timeout=3)
+            response.raise_for_status()
+            temperature = lhm_cpu_temperature(response.json())
+            self.cpu_temp = temperature if temperature is not None else "N/A"
+        except (requests.RequestException, ValueError):
+            self.cpu_temp = "N/A"
+        finally:
+            self.cpu_temp_busy = False
 
     def refresh_weather(self):
         """Lance la récupération de la météo, sauf si une récupération est déjà en cours."""
