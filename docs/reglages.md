@@ -18,6 +18,8 @@ La plupart des clés se règlent aussi depuis l'onglet Réglages. Si le fichier 
 - `theme` : thème de l'interface : `Tableau de bord`, `Cyan`, `Violet` ou `Vert`.
 - `font_size` : taille du texte en pixels : `12`, `13` ou `15`.
 - `voice_volume` : volume de la voix d'Alia, en pourcentage, de `10` à `100`.
+- `piper_exe` : chemin du programme Piper (synthèse vocale) ; vide, Alia cherche `piper` dans le PATH sur Mac, et utilise `E:\venv\Scripts\piper.exe` sous Windows ; lu au démarrage.
+- `piper_voice` : chemin du fichier de voix Piper (`.onnx`, à télécharger sur https://huggingface.co/rhasspy/piper-voices) ; vide, Alia utilise `models/fr_FR-siwis-medium.onnx` à côté de `main.py` sur Mac, et `E:\models\fr_FR-siwis-medium.onnx` sous Windows ; lu au démarrage.
 
 ## Météo
 

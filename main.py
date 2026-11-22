@@ -34,8 +34,11 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QObject, QThread, pyqtSignal, Qt, QTimer, QPointF, QRectF
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QFont, QPolygonF, QRadialGradient
 from memoire import save_fact, forget_fact, format_facts
-# Fonctions propres à Windows (son, volume, lancement d'applications)
-from plateforme_windows import launch_application, change_volume, stop_speaking, play_wav_until
+# Fonctions propres au système (son, volume, lancement d'applications) : macOS ou Windows
+if sys.platform == "darwin":
+    from plateforme_mac import launch_application, change_volume, stop_speaking, play_wav_until
+else:
+    from plateforme_windows import launch_application, change_volume, stop_speaking, play_wav_until
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)  # dossier de Alia.exe
@@ -111,9 +114,15 @@ BARGE_IN_MIN_LEVEL = 0.02         # seuil minimal, même dans une pièce silenci
 BARGE_IN_SUSTAIN_SECONDS = 0.4    # durée minimale du son fort pour interrompre
 BARGE_IN_TICK_MS = 50
 
-# Synthèse vocale : Piper
-PIPER_EXE = r"E:\venv\Scripts\piper.exe"
-PIPER_VOICE = r"E:\models\fr_FR-siwis-medium.onnx"
+# Synthèse vocale : Piper. Les chemins se règlent dans settings.json (piper_exe, piper_voice) ;
+# PIPER_EXE et PIPER_VOICE sont lus plus bas, après les fonctions de lecture des réglages.
+# Valeurs par défaut si les clés sont absentes :
+if sys.platform == "darwin":
+    DEFAULT_PIPER_EXE = "piper"     # cherché dans le PATH au démarrage
+    DEFAULT_PIPER_VOICE = os.path.join(BASE_DIR, "models", "fr_FR-siwis-medium.onnx")
+else:
+    DEFAULT_PIPER_EXE = r"E:\venv\Scripts\piper.exe"
+    DEFAULT_PIPER_VOICE = r"E:\models\fr_FR-siwis-medium.onnx"
 DEFAULT_VOICE_VOLUME = 50       # en pourcentage, entre 10 et 100
 VOICE_REPLY_RULE = (
     "Tu es en conversation vocale : ta réponse sera lue à voix haute. "
@@ -563,6 +572,22 @@ def save_settings_file(url, model, brave_key, theme, font_size):
     })
     with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
+
+
+def load_piper_paths():
+    """Renvoie (programme Piper, fichier de voix) : settings.json, sinon valeurs par défaut du système."""
+    import shutil
+
+    data = load_settings_data()
+    exe = str(data.get("piper_exe", "")).strip() or DEFAULT_PIPER_EXE
+    voice = str(data.get("piper_voice", "")).strip() or DEFAULT_PIPER_VOICE
+    if not os.path.isabs(exe):
+        exe = shutil.which(exe) or exe     # « piper » seul : recherche dans le PATH
+    return exe, voice
+
+
+# Lus une fois au démarrage : un changement dans settings.json demande de relancer Alia
+PIPER_EXE, PIPER_VOICE = load_piper_paths()
 
 
 def load_voice_volume():
@@ -1289,7 +1314,7 @@ class SpeakWorker(QThread):
             return
         if not os.path.exists(PIPER_EXE) or not os.path.exists(PIPER_VOICE):
             self.failed.emit(
-                "Piper ou la voix introuvable. Vérifie PIPER_EXE et PIPER_VOICE dans main.py."
+                "Piper ou la voix introuvable. Vérifie piper_exe et piper_voice dans settings.json."
             )
             return
 
