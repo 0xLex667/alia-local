@@ -1,0 +1,42 @@
+# Réglages d'Alia
+
+Alia lit ses réglages dans `settings.json`, à côté de `main.py`. Pour commencer, copie `settings.example.json` sous le nom `settings.json`, puis remplis les valeurs. Ne publie jamais ton `settings.json` : il contient tes clés d'API (il est déjà dans `.gitignore`).
+
+La plupart des clés se règlent aussi depuis l'onglet Réglages. Si le fichier n'est pas du JSON valide, Alia l'ignore entièrement et revient aux valeurs par défaut.
+
+## Ollama (mode Local)
+
+- `server_url` : adresse du serveur Ollama, en général `http://localhost:11434`.
+- `model_name` : modèle Ollama utilisé pour répondre ; la commande `ollama list` donne les noms installés.
+
+## Recherche web
+
+- `brave_api_key` : clé de l'API Brave Search, à créer sur https://brave.com/search/api/ ; vide, la recherche web est indisponible.
+
+## Apparence et voix
+
+- `theme` : thème de l'interface : `Tableau de bord`, `Cyan`, `Violet` ou `Vert`.
+- `font_size` : taille du texte en pixels : `12`, `13` ou `15`.
+- `voice_volume` : volume de la voix d'Alia, en pourcentage, de `10` à `100`.
+
+## Météo
+
+- `meteo_latitude` : latitude de ta ville, en degrés décimaux (Paris : `48.8566`) ; aucune clé d'API n'est nécessaire, la météo vient d'Open-Meteo.
+- `meteo_longitude` : longitude de ta ville, en degrés décimaux (Paris : `2.3522`).
+- `meteo_nom` : nom de la ville affiché dans le menu et dans les réponses ; si une des trois clés météo manque, la météo est « non configurée ».
+
+## Mode Cloud
+
+- `mode` : `local` pour Ollama, `cloud` pour un service en ligne (pas encore implémenté).
+- `cloud_fournisseur` : service utilisé en mode Cloud : `claude`, `chatgpt` ou `gemini`.
+- `cloud_claude_cle` : clé d'API Anthropic, à créer dans la console Claude (https://platform.claude.com), rubrique API Keys.
+- `cloud_claude_modele` : modèle Claude, par exemple `claude-opus-5-5`.
+- `cloud_chatgpt_cle` : clé d'API OpenAI, à créer sur https://platform.openai.com/api-keys.
+- `cloud_chatgpt_modele` : modèle OpenAI ; vérifie le nom actuel dans la documentation d'OpenAI.
+- `cloud_gemini_cle` : clé d'API Gemini, à créer dans Google AI Studio (https://aistudio.google.com/apikey).
+- `cloud_gemini_modele` : modèle Gemini ; vérifie le nom actuel dans la documentation de Google.
+
+## Projets Claude Code et permissions
+
+- `dossiers_autorises` : dossiers où l'outil `creer_projet_claude` peut créer un projet, sous la forme nom court → chemin complet ; sans cette clé, l'outil refuse toute création.
+- `autorisations_toujours` : outils de niveau N2 autorisés sans confirmation (`ouvrir_application`, `ouvrir_site`) ; se remplit avec la case « Toujours autoriser » et se vide dans l'onglet Réglages.
