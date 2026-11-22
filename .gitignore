@@ -1,5 +1,7 @@
+# Données personnelles (restent sur le PC, jamais dans Git)
 settings.json
 conversations.json
+memoire.json
 projects.json
 
 venv/

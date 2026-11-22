@@ -1,8 +1,8 @@
 {
     "server_url": "http://localhost:11434",
     "model_name": "qwen2.5:7b",
-    "brave_api_key": "BSAQXRI5oKg9hyi50hjnJq77xLbiNyP",
-    "theme": "Cyan (d\u00e9faut)",
+    "brave_api_key": "",
+    "theme": "Cyan (défaut)",
     "font_size": 15,
     "voice_volume": 20
 }
