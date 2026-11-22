@@ -12,6 +12,7 @@ Modèle par défaut : qwen3.5:4b
 
 import sys
 import json
+import math
 import os
 import re
 import html
@@ -23,14 +24,15 @@ import webbrowser
 from datetime import datetime
 
 import requests
+import psutil
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QLineEdit, QPushButton, QTabWidget, QMessageBox,
     QComboBox, QFrame, QScrollArea, QGraphicsDropShadowEffect, QCheckBox,
-    QInputDialog, QMenu, QSlider,
+    QInputDialog, QMenu, QSlider, QGridLayout, QSizePolicy,
 )
-from PyQt6.QtCore import QThread, pyqtSignal, Qt, QTimer
-from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtCore import QObject, QThread, pyqtSignal, Qt, QTimer, QPointF, QRectF
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QFont, QPolygonF, QRadialGradient
 from memoire import save_fact, forget_fact, format_facts
 
 if getattr(sys, "frozen", False):
@@ -41,6 +43,28 @@ ICON_PATH = os.path.join(BASE_DIR, "alia.ico")
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen3.5:4b"
+
+# Fournisseurs du mode Cloud : adresse du service et modèle proposé par défaut.
+# À VÉRIFIER sur la documentation officielle de chaque service avant d'écrire les appels :
+# les adresses et surtout les noms de modèles changent régulièrement.
+CLOUD_PROVIDERS = {
+    "claude": {
+        "label": "Claude",
+        "url": "https://api.anthropic.com/v1/messages",
+        "model": "claude-opus-5-5",
+    },
+    "chatgpt": {
+        "label": "ChatGPT",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "model": "gpt-5",
+    },
+    "gemini": {
+        "label": "Gemini",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "model": "gemini-2.5-pro",
+    },
+}
+DEFAULT_CLOUD_PROVIDER = "claude"
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 CONVERSATIONS_PATH = os.path.join(BASE_DIR, "conversations.json")
 PROJECTS_PATH = os.path.join(BASE_DIR, "projects.json")
@@ -94,6 +118,11 @@ VOICE_REPLY_RULE = (
     "Réponds en deux ou trois phrases maximum, sans liste, sans Markdown "
     "et sans code."
 )
+BASE_STYLE_RULE = (
+    "Réponds avec un ton naturel, comme dans une conversation orale : "
+    "des phrases simples, sans répéter les termes de la question. "
+    "N'emploie jamais de formules du type « je me souviens que »."
+)
 
 # Applications que Alia a le droit d'ouvrir : clé -> (nom affiché, programme)
 TOOL_APPS = {
@@ -108,6 +137,27 @@ TOOL_SITES = {
 }
 
 MINUTEUR_MAX_MINUTES = 180
+CLAUDE_TIMEOUT_SECONDS = 300    # délai maximum pour Claude Code (cinq minutes)
+
+# Météo : Open-Meteo, sans clé d'API
+METEO_URL = "https://api.open-meteo.com/v1/forecast"
+METEO_TIMEOUT_SECONDS = 10
+METEO_REFRESH_MS = 30 * 60 * 1000   # localisation et météo mises à jour toutes les 30 minutes
+# Lieu de la météo : coordonnées de settings.json en priorité ; sinon, localisation
+# d'après l'adresse IP (ip-api.com, sans clé)
+IP_LOCATION_URL = "http://ip-api.com/json"
+IP_LOCATION_TIMEOUT_SECONDS = 5
+WEATHER_CODES = {
+    0: "ciel dégagé", 1: "peu nuageux", 2: "partiellement nuageux", 3: "couvert",
+    45: "brouillard", 48: "brouillard givrant",
+    51: "pluie faible", 53: "pluie modérée", 55: "pluie forte",
+    56: "pluie verglaçante faible", 57: "pluie verglaçante",
+    61: "pluie faible", 63: "pluie modérée", 65: "pluie forte",
+    66: "pluie verglaçante faible", 67: "pluie verglaçante",
+    71: "neige faible", 73: "neige modérée", 75: "neige forte", 77: "grains de neige",
+    80: "averses faibles", 81: "averses modérées", 82: "averses violentes",
+    95: "orage", 96: "orage avec grêle", 99: "orage avec forte grêle",
+}
 
 # Outils proposés au modèle (format attendu par Ollama)
 TOOLS = [
@@ -234,11 +284,70 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "creer_projet_claude",
+            "description": (
+                "Crée un dossier de projet et demande à Claude Code de le réaliser. "
+                "Utilise cet outil uniquement si l'utilisateur demande explicitement "
+                "de créer un projet avec Claude Code."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "nom": {"type": "string", "description": "Nom simple du dossier, par exemple Snake"},
+                    "consigne": {"type": "string", "description": "La demande à donner à Claude Code"},
+                    "dossier": {
+                        "type": "string",
+                        "description": (
+                            "Nom court d'un dossier autorisé où créer le projet, par exemple "
+                            "projets ou archives. Jamais un chemin. Par défaut : projets."
+                        ),
+                    },
+                },
+                "required": ["nom", "consigne"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "meteo",
+            "description": (
+                "Donne la météo actuelle de la ville configurée. Utilise cet outil quand "
+                "l'utilisateur demande le temps qu'il fait ou la température dehors."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
 ]
+
+# Niveau de permission de chaque outil :
+#   N1 : exécuté directement
+#   N2 : confirmation, avec la possibilité de « Toujours autoriser » l'outil
+#   N3 : confirmation à chaque fois, jamais d'autorisation permanente
+NIVEAUX_OUTILS = {
+    "meteo": "N1",
+    "minuteur": "N1",
+    "retenir_info": "N1",
+    "oublier_info": "N1",
+    "regler_volume": "N1",
+    "ouvrir_application": "N2",
+    "ouvrir_site": "N2",
+    "creer_projet_claude": "N3",
+}
 
 # --- Thèmes ---
 THEMES = {
-    "Cyan (défaut)": {
+    "Tableau de bord": {
+        "bg": "#050508", "card": "#0d0d14", "text": "#e6faff",
+        "user": "#00f3ff", "alia": "#00f3ff", "error": "#ff5577",
+        "user_bg": "#0b2a33", "alia_bg": "#0d0d14", "error_bg": "#2e0f17",
+        "claude": "#ffd166", "claude_bg": "#2a240b",
+        "button_border": "1px",
+    },
+    "Cyan": {
         "bg": "#050508", "card": "#0d0d14", "text": "#e6faff",
         "user": "#00f3ff", "alia": "#bc13fe", "error": "#ff5577",
         "user_bg": "#0b2a33", "alia_bg": "#1d0f2e", "error_bg": "#2e0f17",
@@ -254,7 +363,7 @@ THEMES = {
         "user_bg": "#0f2a12", "alia_bg": "#2a240b", "error_bg": "#2e0f17",
     },
 }
-DEFAULT_THEME = "Cyan (défaut)"
+DEFAULT_THEME = "Tableau de bord"
 FONT_SIZES = {"Petite": 12, "Normale": 13, "Grande": 15}
 DEFAULT_FONT_SIZE = 13
 MUTED = "#5a6b7a"
@@ -297,7 +406,7 @@ QComboBox QAbstractItemView {{
 QPushButton {{
     background: #1a1a2e;
     color: {t['user']};
-    border: 2px solid {t['user']};
+    border: {t.get('button_border', '2px')} solid {t['user']};
     border-radius: 8px;
     padding: 6px 12px;
     font-weight: bold;
@@ -395,6 +504,39 @@ def load_brave_key():
     return str(load_settings_data().get("brave_api_key", "")).strip()
 
 
+def load_cloud_settings():
+    """Renvoie (mode, fournisseur, {fournisseur: (clé API, modèle)}).
+
+    Le mode vaut « local » et le fournisseur « claude » par défaut. Un modèle non renseigné
+    prend la valeur par défaut de CLOUD_PROVIDERS.
+    """
+    data = load_settings_data()
+    mode = data.get("mode", "local")
+    if mode not in ("local", "cloud"):
+        mode = "local"
+    provider = data.get("cloud_fournisseur", DEFAULT_CLOUD_PROVIDER)
+    if provider not in CLOUD_PROVIDERS:
+        provider = DEFAULT_CLOUD_PROVIDER
+    credentials = {
+        name: (str(data.get(f"cloud_{name}_cle", "")).strip(),
+               str(data.get(f"cloud_{name}_modele", "")).strip() or info["model"])
+        for name, info in CLOUD_PROVIDERS.items()
+    }
+    return mode, provider, credentials
+
+
+def save_cloud_settings(mode, provider, credentials):
+    """Enregistre le mode, le fournisseur et la clé et le modèle de chaque fournisseur."""
+    data = load_settings_data()
+    data["mode"] = mode
+    data["cloud_fournisseur"] = provider
+    for name, (api_key, model) in credentials.items():
+        data[f"cloud_{name}_cle"] = api_key
+        data[f"cloud_{name}_modele"] = model
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+
+
 def load_theme_prefs():
     """Renvoie (nom du thème, taille du texte) enregistrés, avec les valeurs par défaut."""
     data = load_settings_data()
@@ -434,6 +576,46 @@ def save_voice_volume(volume):
     """Enregistre le volume de la voix dans settings.json sans toucher aux autres réglages."""
     data = load_settings_data()
     data["voice_volume"] = int(volume)
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+
+
+def load_always_allowed():
+    """Outils N2 autorisés sans confirmation (clé autorisations_toujours de settings.json).
+
+    Un outil qui n'est pas de niveau N2 est ignoré, même s'il figure dans le fichier.
+    """
+    names = load_settings_data().get("autorisations_toujours", [])
+    if not isinstance(names, list):
+        return []
+    return [n for n in names if NIVEAUX_OUTILS.get(n) == "N2"]
+
+
+class SettingsUnreadableError(Exception):
+    """settings.json existe mais ne se lit pas : on refuse de l'écraser."""
+
+
+def save_always_allowed(names):
+    """Enregistre la liste des outils toujours autorisés sans toucher aux autres réglages.
+
+    Si settings.json existe mais ne se lit pas, n'écrit rien et lève SettingsUnreadableError :
+    réécrire le fichier ferait perdre tous les autres réglages.
+    """
+    data = {}
+    if os.path.exists(SETTINGS_PATH):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            raise SettingsUnreadableError(
+                f"settings.json est illisible ({e}). Rien n'a été enregistré : "
+                "corrige le fichier, puis réessaie."
+            )
+        if not isinstance(data, dict):
+            raise SettingsUnreadableError(
+                "settings.json ne contient pas un objet JSON. Rien n'a été enregistré."
+            )
+    data["autorisations_toujours"] = sorted(set(names))
     with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
 
@@ -565,6 +747,268 @@ def change_volume(action):
     except Exception as e:
         return f"Impossible de régler le volume : {e}"
     return "Action de volume inconnue."
+
+
+def load_allowed_dirs():
+    """Dossiers autorisés pour les projets Claude : nom court -> chemin complet.
+
+    Lus uniquement dans settings.json (clé dossiers_autorises), sans dossier par défaut :
+    renvoie un dictionnaire vide si la clé est absente ou le fichier illisible.
+    Seuls les chemins absolus sont gardés.
+    """
+    data = load_settings_data().get("dossiers_autorises")
+    allowed = {}
+    if isinstance(data, dict):
+        for name, path in data.items():
+            name, path = str(name).strip().lower(), str(path or "").strip()
+            if name and path and os.path.isabs(path):
+                allowed[name] = path
+    return allowed
+
+
+def safe_project_name(nom):
+    """Renvoie le nom de dossier s'il est simple, ou None s'il contient un chemin ou un caractère interdit."""
+    nom = str(nom or "").strip()
+    if not nom or ".." in nom or nom.endswith((".", " ")):
+        return None
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', nom):
+        return None
+    return nom
+
+
+def parse_confirmation(text):
+    """« non » annule toujours ; seul un « oui » clair (rien d'autre) confirme ; sinon None."""
+    words = re.findall(r"[a-zàâäçéèêëîïôöùûüÿœ']+", (text or "").lower())
+    if "non" in words:
+        return "non"
+    if words and all(w == "oui" for w in words):
+        return "oui"
+    return None
+
+
+class ClaudeProjectWorker(QThread):
+    """Crée le dossier du projet puis lance Claude Code (claude -p), sans shell, avec un délai maximum."""
+
+    def __init__(self, folder, consigne, parent=None):
+        super().__init__(parent)
+        self.folder = folder
+        self.consigne = consigne
+        self.output = ""
+        self.success = False   # vrai seulement si Claude Code s'est terminé sans erreur
+
+    def run(self):
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            # acceptEdits : Claude Code peut créer et modifier des fichiers, pas lancer de commandes
+            result = subprocess.run(
+                ["claude", "-p", "--permission-mode", "acceptEdits", self.consigne],
+                cwd=self.folder, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=CLAUDE_TIMEOUT_SECONDS,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            output = (result.stdout or "").strip()
+            if result.returncode != 0:
+                details = (result.stderr or "").strip() or output
+                output = f"Claude Code s'est arrêté avec une erreur (code {result.returncode}).\n{details}"
+            self.output = output or "Claude Code n'a rien renvoyé."
+            self.success = result.returncode == 0
+        except FileNotFoundError:
+            self.output = "Claude Code introuvable : vérifie que la commande claude est installée."
+        except subprocess.TimeoutExpired:
+            self.output = "Claude Code n'a pas terminé en cinq minutes : il a été arrêté."
+        except OSError as e:
+            self.output = f"Impossible de lancer Claude Code : {e}"
+
+
+class TaskQueue(QObject):
+    """File de tâches en mémoire : une seule tâche à la fois, dans l'ordre d'arrivée.
+
+    Rien n'est enregistré dans un fichier : la liste disparaît à la fermeture d'Alia.
+    Le signal changed est émis à chaque ajout et à chaque changement d'état.
+    """
+
+    changed = pyqtSignal()
+
+    WAITING, RUNNING, DONE, FAILED = "en attente", "en cours", "terminée", "échouée"
+    MAX_KEPT = 50   # au-delà, les plus anciennes tâches finies sont oubliées
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tasks = []         # {id, libelle, etat, debut}, dans l'ordre d'arrivée
+        self._starters = {}     # id -> fonction qui lance le travail de la tâche
+        self._next_id = 1
+        self._current = None
+
+    def add(self, label, start):
+        """Ajoute une tâche et la lance dès que c'est son tour.
+
+        start(done) lance le travail ; il doit appeler done(True) ou done(False) à la fin.
+        """
+        task = {"id": self._next_id, "libelle": label, "etat": self.WAITING, "debut": None}
+        self._next_id += 1
+        self.tasks.append(task)
+        self._starters[task["id"]] = start
+        self._forget_old()
+        self.changed.emit()
+        self._run_next()
+        return task
+
+    def recent(self, count):
+        """Les dernières tâches, de la plus récente à la plus ancienne."""
+        return list(reversed(self.tasks[-count:]))
+
+    def _run_next(self):
+        if self._current is not None:
+            return
+        task = next((t for t in self.tasks if t["etat"] == self.WAITING), None)
+        if task is None:
+            return
+        self._current = task
+        task["etat"] = self.RUNNING
+        task["debut"] = datetime.now()
+        self.changed.emit()
+        start = self._starters.pop(task["id"])
+        try:
+            start(lambda ok, t=task: self._finish(t, ok))
+        except Exception:
+            self._finish(task, False)
+
+    def _finish(self, task, ok):
+        if task is not self._current:
+            return
+        task["etat"] = self.DONE if ok else self.FAILED
+        self._current = None
+        self.changed.emit()
+        self._run_next()
+
+    def _forget_old(self):
+        finished = (self.DONE, self.FAILED)
+        while len(self.tasks) > self.MAX_KEPT:
+            old = next((t for t in self.tasks if t["etat"] in finished), None)
+            if old is None:
+                break
+            self.tasks.remove(old)
+
+
+class WeatherError(Exception):
+    """Météo impossible à récupérer : réseau ou réponse illisible."""
+
+
+def load_weather_place():
+    """Renvoie (latitude, longitude, nom) depuis settings.json, ou None si la météo n'est pas configurée."""
+    data = load_settings_data()
+    try:
+        latitude = float(data["meteo_latitude"])
+        longitude = float(data["meteo_longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    name = str(data.get("meteo_nom", "")).strip()
+    return (latitude, longitude, name) if name else None
+
+
+def locate_by_ip():
+    """Renvoie (latitude, longitude, ville) d'après l'adresse IP, ou None si le service échoue."""
+    try:
+        response = requests.get(IP_LOCATION_URL, timeout=IP_LOCATION_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("status") != "success":
+            return None
+        city = str(data.get("city") or "").strip()
+        return (float(data["lat"]), float(data["lon"]), city or "Position inconnue")
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        return None
+
+
+def format_temperature(value):
+    """8.9 -> « 8,9 °C »."""
+    return f"{value:.1f}".replace(".", ",") + " °C"
+
+
+def fetch_weather():
+    """Météo actuelle : {nom, temperature, temps}, ou None si aucun lieu n'est connu.
+
+    Le lieu vient des coordonnées de settings.json ; si elles manquent, de l'adresse IP.
+    Lève WeatherError en cas de problème réseau avec Open-Meteo.
+    """
+    place = load_weather_place() or locate_by_ip()
+    if place is None:
+        return None
+    latitude, longitude, name = place
+    try:
+        response = requests.get(
+            METEO_URL,
+            params={"latitude": latitude, "longitude": longitude,
+                    "current": "temperature_2m,weather_code"},
+            timeout=METEO_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        current = response.json()["current"]
+        return {
+            "nom": name,
+            "temperature": float(current["temperature_2m"]),
+            "temps": WEATHER_CODES.get(int(current["weather_code"]), "temps inconnu"),
+        }
+    except (KeyError, TypeError, ValueError):
+        raise WeatherError("Réponse d'Open-Meteo illisible, météo indisponible.")
+    except requests.exceptions.Timeout:
+        raise WeatherError(f"Open-Meteo n'a pas répondu en {METEO_TIMEOUT_SECONDS} secondes.")
+    except requests.exceptions.ConnectionError:
+        raise WeatherError("Impossible de joindre Open-Meteo : vérifie la connexion Internet.")
+    except requests.exceptions.HTTPError as e:
+        raise WeatherError(f"Open-Meteo a renvoyé une erreur (code {e.response.status_code}).")
+    except requests.RequestException as e:
+        raise WeatherError(f"Erreur réseau pendant la récupération de la météo : {e}")
+
+
+# Dernier relevé météo, mis à jour en arrière-plan : l'outil meteo le lit sans attendre
+_last_weather = None          # (météo, heure du relevé)
+_last_weather_error = ""      # dernière erreur de récupération, s'il y en a une
+
+
+def update_weather_cache():
+    """Récupère la météo et la garde en mémoire (hors du fil de l'interface).
+
+    Renvoie le texte à afficher dans l'en-tête.
+    """
+    global _last_weather, _last_weather_error
+    try:
+        weather = fetch_weather()
+    except WeatherError as e:
+        _last_weather_error = str(e)
+        return "Météo indisponible"
+    if weather is None:
+        _last_weather_error = ("aucune coordonnée dans settings.json, et localisation "
+                               "par l'adresse IP impossible")
+        return "Météo indisponible"
+    _last_weather = (weather, datetime.now())
+    _last_weather_error = ""
+    return (f"{weather['nom']} : {format_temperature(weather['temperature'])}, "
+            f"{weather['temps']}")
+
+
+def weather_report():
+    """Outil meteo : répond tout de suite avec le dernier relevé, sans appeler Internet."""
+    if _last_weather is None:
+        # Aucun relevé encore : on en demande un en arrière-plan, sans attendre
+        threading.Thread(target=update_weather_cache, daemon=True).start()
+        reason = f" ({_last_weather_error})" if _last_weather_error else ""
+        return f"Météo pas encore disponible{reason}, réessaie dans un instant."
+    weather, when = _last_weather
+    return (f"À {weather['nom']}, il fait {format_temperature(weather['temperature'])}, "
+            f"{weather['temps']} (relevé à {when:%H} h {when:%M}).")
+
+
+class WeatherWorker(QThread):
+    """Récupère la météo en arrière-plan pour le menu latéral et la garde pour l'outil."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.text = "Météo indisponible"
+
+    def run(self):
+        self.text = update_weather_cache()
 
 
 # ============================================================================
@@ -1036,6 +1480,39 @@ def build_web_context(results):
 # THREAD D'APPEL À OLLAMA
 # ============================================================================
 
+# Une fonction par service. Pas encore implémentées : aucune ne fait d'appel réseau.
+# Pour Claude, l'appel devra passer par le SDK officiel (pip install anthropic).
+
+def call_claude_api(api_key, model, messages):
+    """Envoie la discussion à Claude (Anthropic). Pas encore implémenté."""
+    return "Mode Cloud (Claude) non implémenté pour l'instant. Repasse en mode Local dans les Réglages."
+
+
+def call_chatgpt_api(api_key, model, messages):
+    """Envoie la discussion à ChatGPT (OpenAI). Pas encore implémenté."""
+    return "Mode Cloud (ChatGPT) non implémenté pour l'instant. Repasse en mode Local dans les Réglages."
+
+
+def call_gemini_api(api_key, model, messages):
+    """Envoie la discussion à Gemini (Google). Pas encore implémenté."""
+    return "Mode Cloud (Gemini) non implémenté pour l'instant. Repasse en mode Local dans les Réglages."
+
+
+CLOUD_CALLS = {
+    "claude": call_claude_api,
+    "chatgpt": call_chatgpt_api,
+    "gemini": call_gemini_api,
+}
+
+
+def call_cloud_api(provider, api_key, model, messages):
+    """Envoie la discussion au fournisseur choisi et renvoie sa réponse."""
+    call = CLOUD_CALLS.get(provider)
+    if call is None:
+        return f"Fournisseur cloud inconnu : {provider}."
+    return call(api_key, model, messages)
+
+
 class StreamWorker(QThread):
     """Appelle Ollama : recherche web, demande d'outils, puis réponse en streaming."""
 
@@ -1055,6 +1532,8 @@ class StreamWorker(QThread):
         self.web_query = web_query
         self.use_tools = use_tools
         self.tool_turn = tool_turn  # {"assistant": ..., "results": [...]} après des actions
+        self.mode, self.cloud_provider, credentials = load_cloud_settings()
+        self.cloud_key, self.cloud_model = credentials[self.cloud_provider]
         self._cancelled = False
 
     def cancel(self):
@@ -1077,6 +1556,12 @@ class StreamWorker(QThread):
                 messages = messages + [self.tool_turn["assistant"]] + [
                     {"role": "tool", "content": r} for r in self.tool_turn["results"]
                 ]
+
+            # Mode Cloud : la structure est prête, l'appel au serveur reste à écrire
+            if self.mode == "cloud":
+                self.failed.emit(call_cloud_api(self.cloud_provider, self.cloud_key,
+                                                self.cloud_model, messages))
+                return
 
             # Étape 1 : le modèle peut demander des outils (réponse complète, sans streaming)
             if self.use_tools and not self.tool_turn:
@@ -1162,6 +1647,9 @@ class Bubble(QFrame):
             "user": (THEME["user"], THEME["user_bg"]),
             "alia": (THEME["alia"], THEME["alia_bg"]),
             "error": (THEME["error"], THEME["error_bg"]),
+            # Sortie de Claude Code : couleurs du thème, sinon celles d'Alia
+            "claude": (THEME.get("claude", THEME["alia"]),
+                       THEME.get("claude_bg", THEME["alia_bg"])),
         }
         color, bg = styles[kind]
 
@@ -1183,7 +1671,7 @@ class Bubble(QFrame):
         self.body = QLabel(text)
         self.body.setWordWrap(True)
         self.body.setTextFormat(
-            Qt.TextFormat.MarkdownText if kind == "alia" else Qt.TextFormat.PlainText
+            Qt.TextFormat.MarkdownText if kind in ("alia", "claude") else Qt.TextFormat.PlainText
         )
         self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.body.setStyleSheet(
@@ -1241,6 +1729,11 @@ class ChatTab(QWidget):
         self.abort_pending = False
         self.timers = []                       # minuteurs en cours
         self.tool_handoff = False              # vrai pendant le passage à l'outil
+        self.pending_project = None            # (dossier, consigne) en attente de ton « oui »
+        self.project_announced = False         # la demande de confirmation a été lue
+        self.claude_worker = None              # Claude Code en cours d'exécution
+        self.claude_done = None                # à appeler quand Claude Code a fini (file de tâches)
+        self.tasks = TaskQueue(self)           # tâches lourdes, une à la fois, en mémoire seulement
 
         # État du mode conversation vocale
         self.conversation_active = False
@@ -1643,6 +2136,7 @@ class ChatTab(QWidget):
         """Un clic lance la conversation, un second clic l'arrête."""
         if self.conversation_active:
             self.conversation_active = False
+            self.cancel_pending_project()
             self.release_listener()
             self.stop_barge_in()
             self.update_conv_button()
@@ -1681,6 +2175,7 @@ class ChatTab(QWidget):
 
     def stop_conversation_with_error(self, message):
         self.conversation_active = False
+        self.cancel_pending_project()
         self.release_listener()
         self.stop_barge_in()
         self.update_conv_button()
@@ -1715,6 +2210,10 @@ class ChatTab(QWidget):
 
     def on_transcribed(self, text):
         if not self.conversation_active:
+            return
+        # Une création de projet attend ta confirmation : la phrase est ta réponse
+        if self.pending_project is not None:
+            self.handle_project_answer(text)
             return
         # « annule » pendant qu'Alia répond ou parle : on arrête, on ne l'envoie pas
         if is_cancel_command(text) and (self.worker is not None or self.speaking):
@@ -1782,6 +2281,9 @@ class ChatTab(QWidget):
             self.set_status(DEFAULT_PLACEHOLDER)
             return
         if self.worker or self.transcriber or self.speaking or self.listener or self.extracting:
+            return
+        if self.pending_project is not None and not self.project_announced:
+            self.announce_project()
             return
         self.start_listening()
 
@@ -1909,17 +2411,18 @@ class ChatTab(QWidget):
         history = [{"role": m["role"], "content": m["content"]}
                    for m in self.current["messages"]]
         facts = format_facts()
-        system_parts = []
+        system_parts = [BASE_STYLE_RULE]
         if facts:
             instruction = (
-                "Quand l'utilisateur te demande ce que tu sais de lui, "
-                "réponds directement avec ces informations, sans hésiter."
+                "Utilise ces informations seulement si l'utilisateur pose une question "
+                "sur lui, ou si elles changent vraiment la réponse. Ne dis jamais que tu "
+                "te souviens de quelque chose, et ne cite jamais un projet, une ville ou "
+                "une autre information sans lien avec la demande."
             )
             system_parts.append(facts + "\n\n" + instruction)
         if self.conversation_active:
             system_parts.append(VOICE_REPLY_RULE)
-        if system_parts:
-            history = [{"role": "system", "content": "\n\n".join(system_parts)}] + history
+        history = [{"role": "system", "content": "\n\n".join(system_parts)}] + history
         return history
 
     def discard_last_user_message(self):
@@ -1945,6 +2448,16 @@ class ChatTab(QWidget):
 
     def run_tool(self, name, args):
         """Exécute un outil demandé par le modèle. Renvoie le résultat sous forme de texte."""
+        # Niveau de permission : un outil sans niveau n'est jamais exécuté
+        level = NIVEAUX_OUTILS.get(name)
+        if level is None:
+            return "Outil inconnu ou sans niveau de permission, aucune action effectuée."
+        if level == "N2":
+            refusal = self.confirm_n2(name, args)
+            if refusal:
+                return refusal
+        # N3 : l'outil demande lui-même ta confirmation à chaque fois (voix ou boîte de dialogue)
+
         if name == "ouvrir_application":
             return self.confirm_and_open_app(str(args.get("application", "")))
         if name == "ouvrir_site":
@@ -1957,6 +2470,11 @@ class ChatTab(QWidget):
             return save_fact(str(args.get("cle", "")), str(args.get("valeur", "")))
         if name == "oublier_info":
             return forget_fact(str(args.get("cle", "")))
+        if name == "creer_projet_claude":
+            return self.request_claude_project(args.get("nom"), args.get("consigne"),
+                                               args.get("dossier"))
+        if name == "meteo":
+            return weather_report()
         return "Outil inconnu, aucune action effectuée."
 
     def on_tool_requested(self, calls, messages, assistant):
@@ -1975,31 +2493,167 @@ class ChatTab(QWidget):
                                  tool_turn={"assistant": assistant, "results": results})
         self.start_worker(follow_up)
 
-    def ask_permission(self, label, action_text):
-        """Demande ta confirmation avant une action qui ouvre quelque chose."""
-        answer = QMessageBox.question(
-            self, "Autoriser Alia",
+    def ask_permission(self, label, action_text, remember=None):
+        """Demande ta confirmation avant une action.
+
+        Avec remember (nom d'un outil N2), la boîte propose « Toujours autoriser » :
+        si tu acceptes en cochant la case, l'outil est enregistré dans autorisations_toujours.
+        """
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Autoriser Alia",
             f"Alia veut {action_text} « {label} ». Autoriser ?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self,
         )
-        return answer == QMessageBox.StandardButton.Yes
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        always = None
+        if remember and NIVEAUX_OUTILS.get(remember) == "N2":
+            always = QCheckBox(f"Toujours autoriser cet outil ({remember})")
+            box.setCheckBox(always)
+        box.exec()
+        if box.standardButton(box.clickedButton()) != QMessageBox.StandardButton.Yes:
+            return False
+        if always is not None and always.isChecked():
+            try:
+                save_always_allowed(load_always_allowed() + [remember])
+            except (OSError, SettingsUnreadableError) as e:
+                # L'action reste autorisée cette fois-ci, mais elle n'est pas mémorisée
+                QMessageBox.warning(self, "Autorisation non mémorisée", str(e))
+        return True
+
+    def describe_n2_action(self, name, args):
+        """(libellé, action) affichés dans la confirmation N2, ou None si les arguments sont invalides."""
+        if name == "ouvrir_application":
+            app = TOOL_APPS.get(str(args.get("application", "")))
+            return (app[0], "ouvrir") if app else None
+        if name == "ouvrir_site":
+            site = TOOL_SITES.get(str(args.get("site", "")))
+            return (site[0], "ouvrir le site") if site else None
+        return (name, "utiliser l'outil")
+
+    def confirm_n2(self, name, args):
+        """N2 : confirmation, sauf si l'outil est toujours autorisé. Renvoie un refus, ou None."""
+        if name in load_always_allowed():
+            return None
+        described = self.describe_n2_action(name, args)
+        if described is None:
+            return None   # arguments invalides : l'outil refusera lui-même, sans rien demander
+        label, action_text = described
+        if self.ask_permission(label, action_text, remember=name):
+            return None
+        return f"L'utilisateur a refusé : {action_text} « {label} »."
 
     def confirm_and_open_app(self, key):
         if key not in TOOL_APPS:
             return "Application non autorisée, aucune action effectuée."
-        label, _ = TOOL_APPS[key]
-        if not self.ask_permission(label, "ouvrir"):
-            return f"L'utilisateur a refusé d'ouvrir {label}."
         return open_allowed_application(key)
 
     def confirm_and_open_site(self, key):
         if key not in TOOL_SITES:
             return "Site non autorisé, aucune action effectuée."
-        label, _ = TOOL_SITES[key]
-        if not self.ask_permission(label, "ouvrir le site"):
-            return f"L'utilisateur a refusé d'ouvrir {label}."
         return open_allowed_site(key)
+
+    # ----- Projet Claude Code -----
+
+    def request_claude_project(self, nom, consigne, dossier=None):
+        """Prépare un projet Claude Code : rien n'est lancé sans ta confirmation."""
+        name = safe_project_name(nom)
+        if name is None:
+            return "Nom de dossier refusé : il faut un nom simple, sans chemin ni « .. »."
+        consigne = str(consigne or "").strip()
+        if not consigne or consigne.startswith("-"):
+            return "Consigne vide ou invalide, aucune action effectuée."
+        # Un projet déjà lancé n'empêche plus d'en demander un autre : il attendra son tour
+        if self.pending_project is not None:
+            return "Un projet Claude Code attend déjà ta confirmation, aucune action effectuée."
+
+        # Seul un nom court de la liste est accepté : un chemin saisi n'y figure jamais
+        allowed = load_allowed_dirs()
+        dir_name = str(dossier or "projets").strip().lower()
+        if not allowed:
+            refusal = ("Aucun dossier autorisé : la clé dossiers_autorises est absente de "
+                       "settings.json, ou ce fichier est illisible (JSON invalide). "
+                       "Rien n'a été créé.")
+            self.add_message("Alia", refusal, "alia")
+            return refusal + " Dis-le à l'utilisateur."
+        if dir_name not in allowed:
+            refusal = (f"Le dossier « {dir_name} » n'est pas autorisé, rien n'a été créé. "
+                       f"Dossiers autorisés : {', '.join(allowed)}.")
+            self.add_message("Alia", refusal, "alia")
+            return refusal + " Dis-le à l'utilisateur."
+        folder = os.path.join(allowed[dir_name], name)
+
+        if self.conversation_active:
+            # La confirmation vocale sera demandée dès que la réponse aura été lue
+            self.pending_project = (folder, consigne, dir_name)
+            self.project_announced = False
+            return ("Rien n'est encore lancé : Alia va demander une confirmation vocale. "
+                    "Dis seulement que tu attends sa confirmation.")
+
+        if not self.ask_permission(
+                folder, f"lancer Claude Code avec la consigne « {consigne} » "
+                        f"dans le dossier {dir_name} :"):
+            return "L'utilisateur a refusé de lancer Claude Code."
+        task = self.launch_claude_project(folder, consigne)
+        if task["etat"] == TaskQueue.WAITING:
+            return (f"Le projet est dans la file des tâches : Claude Code se lancera dans {folder} "
+                    "quand la tâche en cours sera finie.")
+        return f"Claude Code a été lancé dans {folder}. Sa réponse s'affichera dans le chat."
+
+    def announce_project(self):
+        """Annonce le projet, le nom court du dossier et la consigne, puis attend « oui » ou « non »."""
+        folder, consigne, dir_name = self.pending_project
+        self.project_announced = True
+        self.add_message(
+            "Alia", f"Créer le projet dans {folder} avec la consigne « {consigne} » ? "
+                    "Réponds oui ou non.", "alia")
+        self.speak(f"Je vais créer le projet {os.path.basename(folder)} dans le dossier "
+                   f"{dir_name} et demander à Claude Code : {consigne}. "
+                   "Tu confirmes ? Réponds oui ou non.")
+
+    def handle_project_answer(self, text):
+        """Seul un « oui » clair lance Claude Code ; « non » annule ; sinon on redemande."""
+        self.add_message("Vous", text, "user", None, "right")
+        answer = parse_confirmation(text)
+        if answer == "non":
+            self.cancel_pending_project()
+            self.speak("D'accord, j'annule.")
+        elif answer == "oui":
+            folder, consigne, _ = self.pending_project
+            self.pending_project = None
+            task = self.launch_claude_project(folder, consigne)
+            if task["etat"] == TaskQueue.WAITING:
+                self.speak("D'accord, je l'ajoute à la file : il partira après la tâche en cours.")
+            else:
+                self.speak("C'est parti, je lance Claude Code.")
+        else:
+            self.project_announced = False   # resume_listening relira la demande
+
+    def cancel_pending_project(self):
+        """Abandonne la création en attente de confirmation, s'il y en a une."""
+        if self.pending_project is not None:
+            self.pending_project = None
+            self.add_message("Alia", "Création du projet annulée.", "alia")
+
+    def launch_claude_project(self, folder, consigne):
+        """Ajoute le projet à la file des tâches ; Claude Code se lance quand vient son tour."""
+        label = f"Création du projet {os.path.basename(folder)}"
+        return self.tasks.add(label, lambda done: self.start_claude_project(folder, consigne, done))
+
+    def start_claude_project(self, folder, consigne, done):
+        """Lance Claude Code en arrière-plan ; sa sortie s'affichera dans le chat."""
+        self.add_message("Alia", f"Je lance Claude Code dans {folder}…", "alia")
+        self.claude_done = done
+        self.claude_worker = ClaudeProjectWorker(folder, consigne)
+        self.claude_worker.finished.connect(self.on_claude_finished)
+        self.claude_worker.start()
+
+    def on_claude_finished(self):
+        worker = self.claude_worker
+        self.claude_worker = None
+        self.add_message("Claude Code", worker.output, "claude")
+        done, self.claude_done = self.claude_done, None
+        if done is not None:
+            done(worker.success)    # la tâche passe en « terminée » ou « échouée »
 
     def on_sources(self, results):
         self.pending_sources = results
@@ -2065,6 +2719,30 @@ class SettingsTab(QWidget):
         super().__init__(parent)
         url, model = load_settings_file()
         theme_name, font_size = load_theme_prefs()
+        mode, provider, credentials = load_cloud_settings()
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Local", "local")
+        self.mode_combo.addItem("Cloud", "cloud")
+        self.mode_combo.setCurrentIndex(self.mode_combo.findData(mode))
+        self.mode_combo.currentIndexChanged.connect(self.update_mode_rows)
+
+        # Mode Cloud : choix du fournisseur, puis une clé API et un modèle par fournisseur
+        self.provider_combo = QComboBox()
+        for name, info in CLOUD_PROVIDERS.items():
+            self.provider_combo.addItem(info["label"], name)
+        self.provider_combo.setCurrentIndex(self.provider_combo.findData(provider))
+        self.provider_combo.currentIndexChanged.connect(self.update_mode_rows)
+
+        self.cloud_inputs = {}
+        for name, info in CLOUD_PROVIDERS.items():
+            api_key, model_name = credentials[name]
+            key_input = QLineEdit(api_key)
+            key_input.setEchoMode(QLineEdit.EchoMode.Password)
+            key_input.setPlaceholderText(f"Clé API {info['label']}")
+            model_input = QLineEdit(model_name)
+            model_input.setPlaceholderText(info["model"])
+            self.cloud_inputs[name] = (key_input, model_input)
 
         self.url_input = QLineEdit(url)
 
@@ -2110,12 +2788,25 @@ class SettingsTab(QWidget):
         model_row.addWidget(self.refresh_btn)
 
         form = QFormLayout()
+        form.addRow("Mode de fonctionnement :", self.mode_combo)
         form.addRow("Serveur API :", self.url_input)
         form.addRow("Modèle Ollama :", model_row)
+        form.addRow("Fournisseur :", self.provider_combo)
+        for name, (key_input, model_input) in self.cloud_inputs.items():
+            label = CLOUD_PROVIDERS[name]["label"]
+            form.addRow(f"Clé API {label} :", key_input)
+            form.addRow(f"Modèle {label} :", model_input)
         form.addRow("Clé Brave :", self.key_input)
         form.addRow("Thème :", self.theme_combo)
         form.addRow("Taille du texte :", self.size_combo)
         form.addRow("Volume de la voix :", volume_row)
+
+        # Autorisations mémorisées (« Toujours autoriser »), retirables une par une
+        self.permissions_box = QWidget()
+        self.permissions_layout = QVBoxLayout(self.permissions_box)
+        self.permissions_layout.setContentsMargins(0, 0, 0, 0)
+        form.addRow("Autorisations mémorisées :", self.permissions_box)
+        self.refresh_permissions()
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -2123,7 +2814,58 @@ class SettingsTab(QWidget):
         layout.addWidget(self.status)
         layout.addStretch()
 
+        self.form = form
+        self.local_rows = [self.url_input, model_row]
+        self.update_mode_rows()
+
         self.refresh_models(silent=True)
+
+    def showEvent(self, event):
+        """À chaque ouverture de l'onglet, la liste reprend les autorisations ajoutées depuis le chat."""
+        super().showEvent(event)
+        self.refresh_permissions()
+
+    def refresh_permissions(self):
+        """Affiche une ligne par outil toujours autorisé, avec un bouton « Retirer »."""
+        while self.permissions_layout.count():
+            item = self.permissions_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        names = load_always_allowed()
+        if not names:
+            self.permissions_layout.addWidget(QLabel("Aucune autorisation mémorisée."))
+            return
+        for name in names:
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel(name), 1)
+            remove_btn = QPushButton("Retirer")
+            remove_btn.clicked.connect(lambda _, n=name: self.remove_permission(n))
+            row_layout.addWidget(remove_btn)
+            self.permissions_layout.addWidget(row)
+
+    def remove_permission(self, name):
+        """Retire tout de suite une autorisation : l'outil redemandera ta confirmation."""
+        try:
+            save_always_allowed([n for n in load_always_allowed() if n != name])
+        except (OSError, SettingsUnreadableError) as e:
+            QMessageBox.warning(self, "Erreur", f"Sauvegarde impossible : {e}")
+            return
+        self.status.setText(f"Autorisation retirée : {name}.")
+        self.refresh_permissions()
+
+    def update_mode_rows(self):
+        """Mode Local : champs Ollama. Mode Cloud : le fournisseur, puis seulement ses champs."""
+        cloud = self.mode_combo.currentData() == "cloud"
+        for row in self.local_rows:
+            self.form.setRowVisible(row, not cloud)
+        self.form.setRowVisible(self.provider_combo, cloud)
+        selected = self.provider_combo.currentData()
+        for name, (key_input, model_input) in self.cloud_inputs.items():
+            visible = cloud and name == selected
+            self.form.setRowVisible(key_input, visible)
+            self.form.setRowVisible(model_input, visible)
 
     def refresh_models(self, silent=False):
         """Demande à Ollama la liste des modèles installés et la affiche."""
@@ -2157,6 +2899,12 @@ class SettingsTab(QWidget):
         try:
             save_settings_file(url, model, key, theme, font_size)
             save_voice_volume(self.volume_slider.value())
+            save_cloud_settings(
+                self.mode_combo.currentData(),
+                self.provider_combo.currentData(),
+                {name: (key_input.text().strip(), model_input.text().strip())
+                 for name, (key_input, model_input) in self.cloud_inputs.items()},
+            )
         except OSError as e:
             QMessageBox.warning(self, "Erreur", f"Sauvegarde impossible : {e}")
             return
@@ -2165,23 +2913,327 @@ class SettingsTab(QWidget):
         self.theme_changed.emit()
 
 
+class GaugeWidget(QWidget):
+    """Cadran rond : arc de fond, arc de valeur, graduations, pourcentage et libellé."""
+
+    START_ANGLE = 225   # en degrés : l'arc part d'en bas à gauche
+    SPAN_ANGLE = 270    # et tourne dans le sens horaire jusqu'en bas à droite
+    TICKS = 28
+
+    def __init__(self, label, parent=None):
+        super().__init__(parent)
+        self.label = label
+        self.value = None
+        self.text = "--"
+        self.setMinimumSize(80, 80)
+
+    def set_value(self, value):
+        """Pourcentage (0 à 100), ou texte comme « N/A » si la mesure est indisponible."""
+        if isinstance(value, (int, float)):
+            self.value = max(0.0, min(100.0, float(value)))
+            self.text = f"{self.value:.0f} %"
+        else:
+            self.value = None
+            self.text = str(value)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = min(self.width(), self.height()) - 4
+        cx, cy = self.width() / 2, self.height() / 2
+        radius = side / 2
+        accent = QColor(THEME["user"])
+
+        # Petites graduations autour du cadran
+        p.setPen(QPen(QColor(MUTED), 1))
+        for i in range(self.TICKS):
+            angle = math.radians(self.START_ANGLE - i * self.SPAN_ANGLE / (self.TICKS - 1))
+            c, s = math.cos(angle), -math.sin(angle)
+            inner = radius * 0.86
+            p.drawLine(QPointF(cx + c * inner, cy + s * inner),
+                       QPointF(cx + c * radius, cy + s * radius))
+
+        # Arc de fond puis arc de valeur
+        thickness = max(3.0, side * 0.07)
+        arc_radius = radius * 0.72
+        arc_rect = QRectF(cx - arc_radius, cy - arc_radius, arc_radius * 2, arc_radius * 2)
+        pen = QPen(QColor("#2a2a38"), thickness)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.setPen(pen)
+        p.drawArc(arc_rect, self.START_ANGLE * 16, -self.SPAN_ANGLE * 16)
+        if self.value:
+            pen.setColor(accent)
+            p.setPen(pen)
+            p.drawArc(arc_rect, self.START_ANGLE * 16,
+                      -int(self.SPAN_ANGLE * self.value / 100 * 16))
+
+        # Pourcentage au centre, libellé en dessous
+        font = QFont(self.font())
+        font.setPixelSize(max(9, int(side * 0.17)))
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(accent)
+        p.drawText(QRectF(cx - radius, cy - side * 0.16, side, side * 0.22),
+                   Qt.AlignmentFlag.AlignCenter, self.text)
+        font.setPixelSize(max(8, int(side * 0.085)))
+        font.setBold(False)
+        p.setFont(font)
+        p.setPen(QColor(THEME["text"]))
+        p.drawText(QRectF(cx - radius, cy + side * 0.07, side, side * 0.12),
+                   Qt.AlignmentFlag.AlignCenter, self.label)
+
+
+class SystemPanel(QWidget):
+    """Cadre du bloc « SYSTEME » : coins coupés, bordure fine, titre et grille de cadrans."""
+
+    CUT = 12            # taille des coins coupés, en pixels
+    TITLE_HEIGHT = 30
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.gauges = {}
+        grid = QGridLayout(self)
+        grid.setContentsMargins(10, self.TITLE_HEIGHT, 10, 10)
+        for i, name in enumerate(("CPU", "MEMOIRE", "GPU", "TEMP")):
+            gauge = GaugeWidget(name)
+            grid.addWidget(gauge, i // 2, i % 2)
+            self.gauges[name] = gauge
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        accent = QColor(THEME["user"])
+        c = self.CUT
+        left, top = 0.5, 0.5
+        right, bottom = self.width() - 0.5, self.height() - 0.5
+
+        # Cadre aux quatre coins coupés en diagonale
+        shape = QPolygonF([
+            QPointF(left + c, top), QPointF(right - c, top),
+            QPointF(right, top + c), QPointF(right, bottom - c),
+            QPointF(right - c, bottom), QPointF(left + c, bottom),
+            QPointF(left, bottom - c), QPointF(left, top + c),
+        ])
+        p.setPen(QPen(accent, 1))
+        p.setBrush(QColor(THEME["card"]))
+        p.drawPolygon(shape)
+
+        # Petite ligne lumineuse en haut à gauche du titre : un halo puis un trait net
+        glow = QColor(accent)
+        glow.setAlpha(70)
+        start, end = QPointF(left + c + 4, top + 1.5), QPointF(left + c + 40, top + 1.5)
+        p.setPen(QPen(glow, 6))
+        p.drawLine(start, end)
+        p.setPen(QPen(accent, 2))
+        p.drawLine(start, end)
+
+        # Titre
+        font = QFont(self.font())
+        font.setPixelSize(FONT_SIZE)
+        font.setBold(True)
+        p.setFont(font)
+        p.drawText(QRectF(left + c + 4, top + 6, self.width() - 2 * c, self.TITLE_HEIGHT - 8),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.title)
+
+
+class StatusPanel(QWidget):
+    """Bloc « STATUT » : même cadre que le bloc système, une ligne libellé / valeur par indicateur."""
+
+    CUT = SystemPanel.CUT
+    TITLE_HEIGHT = SystemPanel.TITLE_HEIGHT
+    paintEvent = SystemPanel.paintEvent     # même cadre aux coins coupés et même titre
+
+    def __init__(self, title, names, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.name_labels = []
+        self.values = {}
+        grid = QGridLayout(self)
+        grid.setContentsMargins(14, self.TITLE_HEIGHT, 14, 12)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+        for row, name in enumerate(names):
+            name_label = QLabel(name)
+            value_label = QLabel("--")
+            value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            # Une valeur trop longue est coupée au lieu d'élargir le menu (texte complet en info-bulle)
+            value_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            grid.addWidget(name_label, row, 0)
+            grid.addWidget(value_label, row, 1)
+            self.name_labels.append(name_label)
+            self.values[name] = value_label
+
+    def set_value(self, name, text):
+        self.values[name].setText(text)
+        self.values[name].setToolTip(text)
+
+    def apply_theme(self):
+        """Libellés en couleur de texte, valeurs en couleur d'accent, comme les cadrans."""
+        for label in self.name_labels:
+            label.setStyleSheet(
+                f"background: transparent; color: {THEME['text']}; font-size: {FONT_SIZE - 1}px;"
+            )
+        for label in self.values.values():
+            label.setStyleSheet(
+                f"background: transparent; color: {THEME['user']}; "
+                f"font-size: {FONT_SIZE - 1}px; font-weight: bold;"
+            )
+        self.update()
+
+
+class TaskPanel(QWidget):
+    """Bloc « TÂCHES » : les dernières tâches avec leur heure de début et leur état."""
+
+    CUT = SystemPanel.CUT
+    TITLE_HEIGHT = SystemPanel.TITLE_HEIGHT
+    paintEvent = SystemPanel.paintEvent     # même cadre que les blocs SYSTEME et STATUT
+    MAX_ROWS = 4
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.title = title
+        self.tasks = []
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(14, self.TITLE_HEIGHT, 14, 12)
+        self.grid.setVerticalSpacing(6)
+        self.grid.setColumnStretch(0, 1)
+        self.rebuild()
+
+    def show_tasks(self, tasks):
+        """Affiche ces tâches (les plus récentes d'abord) ; appelé à chaque changement d'état."""
+        self.tasks = tasks[:self.MAX_ROWS]
+        self.rebuild()
+
+    def apply_theme(self):
+        self.rebuild()
+        self.update()
+
+    def rebuild(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        size = FONT_SIZE - 1
+        if not self.tasks:
+            empty = QLabel("Aucune tâche pour l'instant.")
+            empty.setStyleSheet(f"background: transparent; color: {MUTED}; font-size: {size}px;")
+            self.grid.addWidget(empty, 0, 0, 1, 2)
+            return
+        state_colors = {
+            TaskQueue.WAITING: MUTED,
+            TaskQueue.RUNNING: THEME["user"],
+            TaskQueue.DONE: THEME["user"],
+            TaskQueue.FAILED: THEME["error"],
+        }
+        for row, task in enumerate(self.tasks):
+            start = task["debut"].strftime("%H:%M") if task["debut"] else "--:--"
+            name = QLabel(f"{start}  {task['libelle']}")
+            name.setToolTip(task["libelle"])
+            # Un libellé trop long est coupé au lieu d'élargir le menu
+            name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            name.setStyleSheet(f"background: transparent; color: {THEME['text']}; font-size: {size}px;")
+            state = QLabel(task["etat"])
+            state.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            state.setStyleSheet(
+                f"background: transparent; color: {state_colors[task['etat']]}; "
+                f"font-size: {size}px; font-weight: bold;"
+            )
+            self.grid.addWidget(name, row, 0)
+            self.grid.addWidget(state, row, 1)
+
+
+class AliaLogo(QWidget):
+    """Logo circulaire de l'en-tête : un cercle fin et un point central lumineux."""
+
+    SIZE = 56
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(self.SIZE, self.SIZE)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        accent = QColor(THEME["user"])
+        center = QPointF(self.width() / 2, self.height() / 2)
+        radius = self.SIZE / 2 - 2
+
+        # Cercle extérieur fin, puis un anneau intérieur plus discret
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(accent, 1.5))
+        p.drawEllipse(center, radius, radius)
+        faint = QColor(accent)
+        faint.setAlpha(90)
+        p.setPen(QPen(faint, 1))
+        p.drawEllipse(center, radius * 0.62, radius * 0.62)
+
+        # Point central lumineux : un halo dégradé, puis un cœur net
+        halo = QRadialGradient(center, radius * 0.45)
+        glow = QColor(accent)
+        glow.setAlpha(170)
+        halo.setColorAt(0.0, glow)
+        glow.setAlpha(0)
+        halo.setColorAt(1.0, glow)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(center, radius * 0.45, radius * 0.45)
+        p.setBrush(accent)
+        p.drawEllipse(center, radius * 0.12, radius * 0.12)
+
+
 class AliaWindow(QWidget):
     """Fenêtre principale d'Alia."""
+
+    DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+    MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
+              "août", "septembre", "octobre", "novembre", "décembre"]
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Alia")
-        self.resize(640, 720)
+        self.resize(960, 720)
+
+        # En-tête : logo à gauche, puis titre, « MARK I · » et définition empilés
+        self.logo = AliaLogo()
 
         self.title_label = QLabel("A.L.I.A.")
-        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.glow = QGraphicsDropShadowEffect()
         self.glow.setOffset(0, 0)
         self.glow.setBlurRadius(24)
         self.title_label.setGraphicsEffect(self.glow)
 
+        self.mark_label = QLabel("MARK I ·")
+
         self.subtitle = QLabel("Assistant Local Intelligent Autonome")
-        self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title_box.addWidget(self.title_label)
+        title_box.addWidget(self.mark_label)
+        title_box.addWidget(self.subtitle)
+
+        # Heure et date en haut à droite
+        self.clock_label = QLabel()
+        self.clock_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.date_label = QLabel()
+        self.date_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        clock_box = QVBoxLayout()
+        clock_box.setSpacing(0)
+        clock_box.addWidget(self.clock_label)
+        clock_box.addWidget(self.date_label)
+        # Météo sous la date : ville trouvée, température et description
+        self.weather_label = QLabel("Météo…")
+        self.weather_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        clock_box.addWidget(self.weather_label)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        header.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addLayout(title_box)
+        header.addStretch()
+        header.addLayout(clock_box)
 
         self.chat = ChatTab()
         self.settings = SettingsTab()
@@ -2191,12 +3243,68 @@ class AliaWindow(QWidget):
         tabs.addTab(self.chat, "Chat")
         tabs.addTab(self.settings, "Réglages")
 
+        # Menu latéral : environ un tiers de la largeur, les onglets le reste
+        self.side_menu = QFrame()
+        self.side_menu.setObjectName("sideMenu")
+        self.menu_title = QLabel("Menu")
+
+        # Bloc « SYSTEME » : quatre cadrans dessinés, en grille 2×2
+        self.system_box = SystemPanel("SYSTEME")
+
+        # Bloc « STATUT » : durée de session, modèle, mode et voix
+        self.session_start = time.monotonic()
+        self.status_box = StatusPanel("STATUT", ["Durée de session", "Modèle", "Mode", "Voix"])
+
+        # Bloc « TÂCHES » : redessiné à chaque changement de la file, sans minuteur
+        self.task_box = TaskPanel("TÂCHES")
+        self.chat.tasks.changed.connect(
+            lambda: self.task_box.show_tasks(self.chat.tasks.recent(TaskPanel.MAX_ROWS))
+        )
+
+        menu_layout = QVBoxLayout(self.side_menu)
+        menu_layout.addWidget(self.menu_title)
+        menu_layout.addWidget(self.system_box)
+        menu_layout.addWidget(self.status_box)
+        menu_layout.addWidget(self.task_box)
+        menu_layout.addStretch()
+
+        body = QHBoxLayout()
+        body.addWidget(self.side_menu, 1)
+        body.addWidget(tabs, 2)
+
         layout = QVBoxLayout(self)
-        layout.addWidget(self.title_label)
-        layout.addWidget(self.subtitle)
-        layout.addWidget(tabs)
+        layout.addLayout(header)
+        layout.addLayout(body)
 
         self.style_header()
+
+        self.update_clock()
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self.update_clock)
+        self.clock_timer.start(1000)
+
+        # Indicateurs système : le GPU est lu en arrière-plan pour ne pas figer l'interface
+        self.gpu_value = "--"
+        self.gpu_busy = False
+        self.update_system_stats()
+        self.stats_timer = QTimer(self)
+        self.stats_timer.timeout.connect(self.update_system_stats)
+        self.stats_timer.start(1000)
+
+        # Météo réelle : au démarrage puis toutes les 30 minutes, en arrière-plan
+        self.weather_worker = None
+        self.refresh_weather()
+        self.weather_timer = QTimer(self)
+        self.weather_timer.timeout.connect(self.refresh_weather)
+        self.weather_timer.start(METEO_REFRESH_MS)
+
+        # Statut : modèle, mode et voix au démarrage (puis à chaque enregistrement des réglages),
+        # durée de session chaque seconde
+        self.update_status_info()
+        self.update_session_time()
+        self.session_timer = QTimer(self)
+        self.session_timer.timeout.connect(self.update_session_time)
+        self.session_timer.start(1000)
 
         # Charge le modèle de reconnaissance pendant que l'interface s'affiche
         self.preloader = PreloadWorker()
@@ -2204,16 +3312,126 @@ class AliaWindow(QWidget):
 
     def style_header(self):
         """Applique les couleurs et la taille du thème à l'en-tête."""
+        # Fond transparent : sinon le halo lumineux entoure le rectangle de l'étiquette
         self.title_label.setStyleSheet(
-            f"color: {THEME['user']}; font-size: {FONT_SIZE + 9}px; font-weight: bold;"
+            f"background: transparent; color: {THEME['user']}; "
+            f"font-size: {FONT_SIZE + 9}px; font-weight: bold;"
         )
         self.glow.setColor(QColor(THEME["user"]))
-        self.subtitle.setStyleSheet(f"color: {MUTED}; font-size: {FONT_SIZE - 2}px;")
+        # « MARK I · » : petites majuscules espacées (l'espacement passe par la police,
+        # la feuille de style Qt ne sait pas le faire)
+        self.mark_label.setStyleSheet(
+            f"color: {THEME['user']}; font-size: {FONT_SIZE - 3}px; font-weight: bold;"
+        )
+        mark_font = self.mark_label.font()
+        mark_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 3)
+        self.mark_label.setFont(mark_font)
+        # Sous-titre : même teinte que l'accent, mais désaturée et éclaircie
+        accent = QColor(THEME["user"])
+        pale = QColor.fromHslF(max(0.0, accent.hslHueF()), 0.45, 0.75)
+        self.subtitle.setStyleSheet(f"color: {pale.name()}; font-size: {FONT_SIZE - 2}px;")
+        self.logo.update()
+        self.side_menu.setStyleSheet(
+            f"QFrame#sideMenu {{ background-color: {THEME['card']};"
+            f" border: 1px solid {THEME['alia']}; border-radius: 6px; }}"
+        )
+        self.menu_title.setStyleSheet(
+            f"background: transparent; color: {THEME['user']};"
+            f" font-size: {FONT_SIZE + 3}px; font-weight: bold;"
+        )
+        self.weather_label.setStyleSheet(
+            f"background: transparent; color: {THEME['text']}; font-size: {FONT_SIZE - 1}px;"
+        )
+        self.system_box.update()
+        self.status_box.apply_theme()
+        self.task_box.apply_theme()
+        self.clock_label.setStyleSheet(
+            f"background: transparent; color: {THEME['user']};"
+            f" font-size: {FONT_SIZE + 7}px; font-weight: bold;"
+        )
+        self.date_label.setStyleSheet(
+            f"background: transparent; color: {THEME['user']}; font-size: {FONT_SIZE - 1}px;"
+        )
+
+    def update_clock(self):
+        """Met à jour l'heure et la date affichées dans l'en-tête."""
+        now = datetime.now()
+        self.clock_label.setText(now.strftime("%H:%M:%S"))
+        self.date_label.setText(
+            f"{self.DAYS[now.weekday()]} {now.day} {self.MONTHS[now.month - 1]} {now.year}"
+        )
+
+    def update_system_stats(self):
+        """Met à jour les indicateurs processeur, mémoire et GPU du menu."""
+        gauges = self.system_box.gauges
+        gauges["CPU"].set_value(psutil.cpu_percent())
+        gauges["MEMOIRE"].set_value(psutil.virtual_memory().percent)
+        gauges["GPU"].set_value(self.gpu_value)
+        gauges["TEMP"].set_value("N/A")
+        if not self.gpu_busy:
+            self.gpu_busy = True
+            threading.Thread(target=self.read_gpu_usage, daemon=True).start()
+
+    def read_gpu_usage(self):
+        """Lit l'utilisation du GPU avec nvidia-smi (« N/A » si la commande échoue)."""
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            self.gpu_value = int(out.splitlines()[0].strip())
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            self.gpu_value = "N/A"
+        finally:
+            self.gpu_busy = False
+
+    def refresh_weather(self):
+        """Lance la récupération de la météo, sauf si une récupération est déjà en cours."""
+        if self.weather_worker is not None:
+            return
+        self.weather_worker = WeatherWorker()
+        self.weather_worker.finished.connect(self.on_weather_finished)
+        self.weather_worker.start()
+
+    def on_weather_finished(self):
+        self.weather_label.setText(self.weather_worker.text)
+        self.weather_worker = None
+
+    def resizeEvent(self, event):
+        """Garde le bloc « SYSTEME » carré quand la largeur du menu change."""
+        super().resizeEvent(event)
+        self.system_box.setFixedHeight(self.system_box.width())
+
+    def update_session_time(self):
+        """Durée écoulée depuis le lancement d'Alia, au format HH:mm:ss."""
+        elapsed = int(time.monotonic() - self.session_start)
+        hours, rest = divmod(elapsed, 3600)
+        minutes, seconds = divmod(rest, 60)
+        self.status_box.set_value("Durée de session", f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+
+    def update_status_info(self):
+        """Modèle Ollama, mode (et fournisseur en Cloud) et voix Piper, lus dans les réglages."""
+        _, model = load_settings_file()
+        self.status_box.set_value("Modèle", model)
+        mode = load_cloud_settings()[0]
+        if mode == "cloud":
+            provider = load_settings_data().get("cloud_fournisseur")
+            text = "Cloud"
+            if provider in CLOUD_PROVIDERS:
+                text += f" · {CLOUD_PROVIDERS[provider]['label']}"
+        else:
+            text = "Local"
+        self.status_box.set_value("Mode", text)
+        voice = os.path.splitext(os.path.basename(PIPER_VOICE))[0]
+        self.status_box.set_value("Voix", voice)
 
     def apply_theme(self):
         """Applique le thème choisi à toute l'application, sans redémarrer."""
         QApplication.instance().setStyleSheet(build_app_style())
         self.style_header()
+        self.update_status_info()
         self.chat.render()
 
 
