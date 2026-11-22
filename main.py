@@ -154,8 +154,11 @@ CLAUDE_TIMEOUT_SECONDS = 300    # délai maximum pour Claude Code (cinq minutes)
 METEO_URL = "https://api.open-meteo.com/v1/forecast"
 METEO_TIMEOUT_SECONDS = 10
 METEO_REFRESH_MS = 30 * 60 * 1000   # localisation et météo mises à jour toutes les 30 minutes
-# Lieu de la météo : coordonnées de settings.json en priorité ; sinon, localisation
-# d'après l'adresse IP (ip-api.com, sans clé)
+# Lieu de la météo :
+#   1. à la maison (l'adresse MAC de la box, box_adresse_mac dans settings.json, figure
+#      dans la table du réseau local) : coordonnées de settings.json ;
+#   2. ailleurs : localisation d'après l'adresse IP (ip-api.com, sans clé) ;
+#   3. en dernier recours : coordonnées de settings.json.
 IP_LOCATION_URL = "http://ip-api.com/json"
 IP_LOCATION_TIMEOUT_SECONDS = 5
 WEATHER_CODES = {
@@ -912,6 +915,35 @@ def locate_by_ip():
         return None
 
 
+def normalize_mac(text):
+    """« AA:BB:CC:DD:EE:FF », « aa-bb-… » ou « 0:1a:… » (macOS) -> « aabbccddeeff » ; None si invalide."""
+    parts = re.split(r"[:-]", str(text or "").strip().lower())
+    if len(parts) != 6 or not all(re.fullmatch(r"[0-9a-f]{1,2}", p) for p in parts):
+        return None
+    return "".join(p.zfill(2) for p in parts)
+
+
+def is_at_home():
+    """Vrai si l'adresse MAC de la box (box_adresse_mac) figure dans la table du réseau local.
+
+    Lit seulement la table locale (arp -a) : aucune requête n'est envoyée à la box.
+    Sans clé valide dans settings.json, on considère qu'on n'est pas à la maison.
+    """
+    box_mac = normalize_mac(load_settings_data().get("box_adresse_mac"))
+    if box_mac is None:
+        return False
+    try:
+        table = subprocess.run(
+            ["arp", "-a"], capture_output=True, text=True, errors="replace", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.findall(r"(?<![0-9a-f:-])(?:[0-9a-f]{1,2}[:-]){5}[0-9a-f]{1,2}(?![0-9a-f:-])",
+                       table.lower())
+    return box_mac in {normalize_mac(mac) for mac in found}
+
+
 def format_temperature(value):
     """8.9 -> « 8,9 °C »."""
     return f"{value:.1f}".replace(".", ",") + " °C"
@@ -920,10 +952,12 @@ def format_temperature(value):
 def fetch_weather():
     """Météo actuelle : {nom, temperature, temps}, ou None si aucun lieu n'est connu.
 
-    Le lieu vient des coordonnées de settings.json ; si elles manquent, de l'adresse IP.
-    Lève WeatherError en cas de problème réseau avec Open-Meteo.
+    À la maison, le lieu vient des coordonnées de settings.json ; ailleurs, de l'adresse IP,
+    avec settings.json en dernier recours. Lève WeatherError en cas de problème réseau
+    avec Open-Meteo.
     """
-    place = load_weather_place() or locate_by_ip()
+    home = load_weather_place() if is_at_home() else None
+    place = home or locate_by_ip() or load_weather_place()
     if place is None:
         return None
     latitude, longitude, name = place

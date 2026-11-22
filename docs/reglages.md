@@ -25,7 +25,8 @@ La plupart des clés se règlent aussi depuis l'onglet Réglages. Si le fichier 
 
 - `meteo_latitude` : latitude de ta ville, en degrés décimaux (Paris : `48.8566`) ; aucune clé d'API n'est nécessaire, la météo vient d'Open-Meteo.
 - `meteo_longitude` : longitude de ta ville, en degrés décimaux (Paris : `2.3522`).
-- `meteo_nom` : nom de la ville affiché dans le menu et dans les réponses ; si une des trois clés météo manque, la météo est « non configurée ».
+- `meteo_nom` : nom de la ville affiché dans l'en-tête et dans les réponses ; ces trois clés servent à la maison, et en dernier recours ailleurs ; hors de la maison, Alia utilise d'abord la ville trouvée d'après l'adresse IP (ip-api.com).
+- `box_adresse_mac` : adresse MAC de ta box (format `AA:BB:CC:DD:EE:FF`), qui permet de savoir si Alia est à la maison ; elle figure dans l'interface de la box, ou dans le résultat de la commande `arp -a`, sur la ligne de l'adresse de la box (souvent `192.168.1.254` ou `192.168.1.1`) ; vide, Alia considère qu'elle n'est pas à la maison.
 
 ## Mode Cloud
 

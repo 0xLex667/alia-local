@@ -10,6 +10,7 @@
     "meteo_latitude": 48.8566,
     "meteo_longitude": 2.3522,
     "meteo_nom": "Paris",
+    "box_adresse_mac": "",
     "mode": "local",
     "cloud_fournisseur": "claude",
     "cloud_claude_cle": "",
