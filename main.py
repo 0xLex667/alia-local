@@ -3365,6 +3365,8 @@ class EngineProvidersDialog(ParametersDialog):
     """Engine & Providers : mode Cloud (Claude) ou Local (Whisper, Ollama, Piper), recherche web, autorisations."""
 
     LOCAL_PROVIDERS = [("Ollama", True), ("LM Studio (bientôt)", False), ("llama.cpp (bientôt)", False)]
+    LISTEN_ENGINES = ["Whisper"]   # moteurs d'écoute ; d'autres pourront s'ajouter ici
+    VOICE_ENGINES = ["Piper"]      # moteurs de voix ; d'autres pourront s'ajouter ici
     CLAUDE_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
 
     def __init__(self, parent=None):
@@ -3372,6 +3374,20 @@ class EngineProvidersDialog(ParametersDialog):
         data = load_settings_data()
         mode, _, credentials = load_cloud_settings()
         url, model = load_settings_file()
+
+        # Clés API : toutes les clés au même endroit, quel que soit le mode
+        claude_key, claude_model = credentials["claude"]
+        self.key_input = QLineEdit(claude_key)
+        self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_input.setPlaceholderText("Clé API Claude")
+        self.brave_input = QLineEdit(load_brave_key())
+        self.brave_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.brave_input.setPlaceholderText("Clé API Brave Search")
+        keys_form = QFormLayout()
+        keys_form.addRow(section_title("Clés API"))
+        keys_form.addRow("Clé Claude :", self.key_input)
+        keys_form.addRow("Clé Brave :", self.brave_input)
+        self.content.addLayout(keys_form)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Local", "local")
@@ -3388,10 +3404,6 @@ class EngineProvidersDialog(ParametersDialog):
         cloud_form.setContentsMargins(0, 0, 0, 0)
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Claude", "claude")
-        claude_key, claude_model = credentials["claude"]
-        self.key_input = QLineEdit(claude_key)
-        self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_input.setPlaceholderText("Clé API Claude")
         self.claude_model_combo = QComboBox()
         self.claude_model_combo.setEditable(True)
         self.claude_model_combo.addItems(self.CLAUDE_MODELS)
@@ -3401,9 +3413,7 @@ class EngineProvidersDialog(ParametersDialog):
         self.claude_code_check.setToolTip("Coché : Claude Code utilise cette clé. Décoché : l'abonnement.")
         cloud_form.addRow(section_title("Claude"))
         cloud_form.addRow("Fournisseur :", self.provider_combo)
-        cloud_form.addRow("Clé API :", self.key_input)
         cloud_form.addRow("Modèle :", self.claude_model_combo)
-        cloud_form.addRow("Claude Code :", self.claude_code_check)
         self.content.addWidget(self.cloud_box)
 
         # Mode Local : écoute, réflexion, voix
@@ -3414,7 +3424,9 @@ class EngineProvidersDialog(ParametersDialog):
         self.whisper_combo = QComboBox()
         self.whisper_combo.addItems(WHISPER_SIZES)
         self.whisper_combo.setCurrentText(load_whisper_size())
-        local_form.addRow(section_title("1. Écoute — Whisper"))
+        self.listen_engine_combo = QComboBox()
+        self.listen_engine_combo.addItems(self.LISTEN_ENGINES)
+        local_form.addRow(section_title("1. Écoute :"), self.listen_engine_combo)
         local_form.addRow("Taille du modèle :", self.whisper_combo)
         local_form.addRow("", TestButton(
             lambda: (lambda s=self.whisper_combo.currentText(): test_whisper(s))))
@@ -3443,22 +3455,20 @@ class EngineProvidersDialog(ParametersDialog):
                      m=self.ollama_combo.currentText().strip(): test_ollama(u, m))))
 
         self.voice_combo = voice_combo(PIPER_VOICE)
-        local_form.addRow(section_title("3. Voix — Piper"))
+        self.voice_engine_combo = QComboBox()
+        self.voice_engine_combo.addItems(self.VOICE_ENGINES)
+        local_form.addRow(section_title("3. Voix :"), self.voice_engine_combo)
         local_form.addRow("Voix :", self.voice_combo)
         local_form.addRow("", TestButton(
             lambda: (lambda v=self.voice_combo.currentData() or PIPER_VOICE: test_piper(v))))
+        local_form.addRow("Claude Code :", self.claude_code_check)
         self.content.addWidget(self.local_box)
 
-        # Recherche web et autorisations, communes aux deux modes
-        self.brave_input = QLineEdit(load_brave_key())
-        self.brave_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.brave_input.setPlaceholderText("Clé API Brave Search")
+        # Autorisations, communes aux deux modes
         self.permissions_box = QWidget()
         self.permissions_layout = QVBoxLayout(self.permissions_box)
         self.permissions_layout.setContentsMargins(0, 0, 0, 0)
         common_form = QFormLayout()
-        common_form.addRow(section_title("Recherche web"))
-        common_form.addRow("Clé Brave :", self.brave_input)
         common_form.addRow(section_title("Autorisations mémorisées"))
         common_form.addRow(self.permissions_box)
         self.content.addLayout(common_form)
@@ -3989,7 +3999,9 @@ class IcosahedronWidget(QWidget):
             color = QColor(assistant_color())
             alpha = 150 + 105 * depth          # toutes allumées, l'arrière un peu moins
         else:
-            color = QColor(THEME["user"])
+            # Couleur choisie dans Customise Assistant sur toutes les faces, quel que soit l'état ;
+            # sans choix, couleur du thème comme avant
+            color = QColor(ASSISTANT_COLOR or THEME["user"])
             if self.state == "ÉCOUTE":
                 color = color.lighter(130)
                 alpha = 60 + 195 * depth
@@ -4290,9 +4302,10 @@ class AliaWindow(QWidget):
         )
 
     def open_settings(self):
-        """Ouvre le menu des paramètres à droite de l'icône, sans la déplacer."""
+        """Ouvre le menu des paramètres à gauche de l'icône, sans la déplacer, pour rester dans la fenêtre."""
         btn = self.settings_btn
-        self.settings_menu.popup(btn.mapToGlobal(QPoint(btn.width(), 0)))
+        menu_width = self.settings_menu.sizeHint().width()
+        self.settings_menu.popup(btn.mapToGlobal(QPoint(-menu_width, 0)))
 
     def open_parameters(self, dialog_class):
         """Affiche une fenêtre de paramètres (ou la ramène devant si elle est déjà ouverte)."""
