@@ -2930,18 +2930,19 @@ class GaugeWidget(QWidget):
     SPAN_ANGLE = 270    # et tourne dans le sens horaire jusqu'en bas à droite
     TICKS = 28
 
-    def __init__(self, label, parent=None):
+    def __init__(self, label, parent=None, unit="%", min_size=80):
         super().__init__(parent)
         self.label = label
+        self.unit = unit        # « % » pour les cadrans principaux, « °C » pour les températures
         self.value = None
         self.text = "--"
-        self.setMinimumSize(80, 80)
+        self.setMinimumSize(min_size, min_size)
 
     def set_value(self, value):
-        """Pourcentage (0 à 100), ou texte comme « N/A » si la mesure est indisponible."""
+        """Valeur de 0 à 100 (l'arc se remplit d'autant), ou texte comme « N/A » si indisponible."""
         if isinstance(value, (int, float)):
             self.value = max(0.0, min(100.0, float(value)))
-            self.text = f"{self.value:.0f} %"
+            self.text = f"{self.value:.0f} {self.unit}"
         else:
             self.value = None
             self.text = str(value)
@@ -2995,21 +2996,43 @@ class GaugeWidget(QWidget):
 
 
 class SystemPanel(QWidget):
-    """Cadre du bloc « SYSTEME » : coins coupés, bordure fine, titre et grille de cadrans."""
+    """Cadre du bloc « SYSTEME » : coins coupés, bordure fine, titre et cadrans en triangle."""
 
     CUT = 12            # taille des coins coupés, en pixels
     TITLE_HEIGHT = 30
+    # Triangle : GPU en haut à gauche, CPU en haut à droite, MEMOIRE en bas au milieu.
+    # Grille de 4 colonnes : chaque cadran principal en occupe 2, d'où la même taille pour les trois.
+    LAYOUT = (("GPU", 0, 0), ("CPU", 0, 2), ("MEMOIRE", 1, 1))
+    # Petits cadrans de température (0 à 100 °C), dans les coins libres du bas :
+    # sous la moitié gauche du GPU et sous la moitié droite du CPU
+    TEMP_LAYOUT = (("GPU", 1, 0), ("CPU", 1, 3))
 
     def __init__(self, title, parent=None):
         super().__init__(parent)
         self.title = title
         self.gauges = {}
+        self.temps = {}     # petits cadrans de température sous GPU et CPU
         grid = QGridLayout(self)
         grid.setContentsMargins(10, self.TITLE_HEIGHT, 10, 10)
-        for i, name in enumerate(("CPU", "MEMOIRE", "GPU", "TEMP")):
+        for column in range(4):
+            grid.setColumnStretch(column, 1)
+        for name, row, column in self.LAYOUT:
             gauge = GaugeWidget(name)
-            grid.addWidget(gauge, i // 2, i % 2)
+            grid.addWidget(gauge, row, column, 1, 2)
             self.gauges[name] = gauge
+        for name, row, column in self.TEMP_LAYOUT:
+            temp = GaugeWidget("température", unit="°C", min_size=40)
+            grid.addWidget(temp, row, column)
+            self.temps[name] = temp
+
+    def set_temperature(self, name, value):
+        """Température en °C sur le petit cadran indiqué, ou « N/A » (cadran vide)."""
+        self.temps[name].set_value(value)
+
+    def apply_theme(self):
+        for gauge in list(self.gauges.values()) + list(self.temps.values()):
+            gauge.update()
+        self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -3295,6 +3318,7 @@ class AliaWindow(QWidget):
 
         # Indicateurs système : le GPU est lu en arrière-plan pour ne pas figer l'interface
         self.gpu_value = "--"
+        self.gpu_temp = "--"
         self.gpu_busy = False
         self.update_system_stats()
         self.stats_timer = QTimer(self)
@@ -3352,7 +3376,7 @@ class AliaWindow(QWidget):
         self.weather_label.setStyleSheet(
             f"background: transparent; color: {THEME['text']}; font-size: {FONT_SIZE - 1}px;"
         )
-        self.system_box.update()
+        self.system_box.apply_theme()
         self.status_box.apply_theme()
         self.task_box.apply_theme()
         self.clock_label.setStyleSheet(
@@ -3377,23 +3401,27 @@ class AliaWindow(QWidget):
         gauges["CPU"].set_value(psutil.cpu_percent())
         gauges["MEMOIRE"].set_value(psutil.virtual_memory().percent)
         gauges["GPU"].set_value(self.gpu_value)
-        gauges["TEMP"].set_value("N/A")
+        self.system_box.set_temperature("GPU", self.gpu_temp)
+        self.system_box.set_temperature("CPU", "N/A")
         if not self.gpu_busy:
             self.gpu_busy = True
             threading.Thread(target=self.read_gpu_usage, daemon=True).start()
 
     def read_gpu_usage(self):
-        """Lit l'utilisation du GPU avec nvidia-smi (« N/A » si la commande échoue)."""
+        """Lit l'utilisation et la température du GPU avec nvidia-smi (« N/A » si la commande échoue)."""
         try:
             out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=utilization.gpu",
+                ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=5, check=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout
-            self.gpu_value = int(out.splitlines()[0].strip())
+            usage, temperature = out.splitlines()[0].split(",")[:2]
+            self.gpu_value = int(usage.strip())
+            self.gpu_temp = int(temperature.strip())
         except (OSError, subprocess.SubprocessError, ValueError, IndexError):
             self.gpu_value = "N/A"
+            self.gpu_temp = "N/A"
         finally:
             self.gpu_busy = False
 
